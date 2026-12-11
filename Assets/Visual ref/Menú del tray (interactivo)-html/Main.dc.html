@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Menú del tray</title>
+<script src="./vendor/open-from-disk.js" data-key="719749c0-98c8-4353-9a2d-87667ff52469" data-page="Main.dc.html" onerror="if(location.protocol==='file:')document.addEventListener('DOMContentLoaded',function(){document.body.textContent='This page needs the files beside it. Extract the whole .zip file first, then open the page from the extracted folder.'})"></script>
+<script src="./vendor/react.js"></script>
+<script src="./vendor/react-dom.js"></script>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+a{color:#2563EB}a:hover{color:#1D4ED8}
+.row:hover{background:var(--hover) !important}
+.ico:hover{filter:brightness(0.96)}
+.seg:focus-visible,.ico:focus-visible,.row:focus-visible{outline:2px solid #2563EB;outline-offset:2px}
+</style>
+</helmet>
+<div style="width: 520px; height: 360px; box-sizing: border-box; display: flex; align-items: center; justify-content: center; background: {{stage}}; font-family: 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif">
+<div style="--hover: {{hover}}; width: 248px; box-sizing: border-box; padding: 8px; border-radius: 8px; background: {{cardBg}}; border: 1px solid {{border}}; box-shadow: 0 8px 24px rgba(0,0,0,0.18); display: flex; flex-direction: column; color: {{text}}">
+
+<div style="display: flex; align-items: center; justify-content: space-between; height: 40px; padding: 0 2px 0 8px">
+<div style="display: flex; align-items: center; gap: 8px">
+<span style="font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; min-width: 34px; text-align: right">{{bateria}}%</span>
+<svg width="30" height="15" viewBox="0 0 30 15" role="img" aria-label="Batería al {{bateria}}%">
+<rect x="0.75" y="0.75" width="25.5" height="13.5" rx="3.5" fill="none" stroke="{{text}}" stroke-width="1.5"></rect>
+<rect x="27.25" y="4.5" width="2.25" height="6" rx="1" fill="{{text}}"></rect>
+<rect x="3" y="3" width="{{fillW}}" height="9" rx="1.75" fill="{{battColor}}"></rect>
+</svg>
+</div>
+<button type="button" class="ico" onClick="{{toggleInicio}}" aria-label="Iniciar con Windows" aria-pressed="{{inicioStr}}" title="Iniciar con Windows: {{inicioTxt}}" style="position: relative; width: 36px; height: 36px; padding: 0; border: 0; border-radius: 8px; background: {{icoBg}}; color: {{icoColor}}; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: background-color .2s ease, color .2s ease">
+<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 3v8"></path><path d="M6.4 6.6a8 8 0 1 0 11.2 0"></path></svg>
+<sc-if value="{{inicio}}" hint-placeholder-val="{{ true }}">
+<span style="position: absolute; right: 5px; bottom: 5px; width: 8px; height: 8px; border-radius: 50%; background: {{badge}}; border: 2px solid {{cardBg}}"></span>
+</sc-if>
+</button>
+</div>
+
+<div style="height: 1px; background: {{border}}; margin: 6px 4px"></div>
+
+<div style="position: relative; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); height: 36px; padding: 3px; margin: 2px 4px; box-sizing: border-box; border-radius: 999px; background: {{pillBg}}">
+<div aria-hidden="true" style="position: absolute; top: 3px; bottom: 3px; left: {{thumbLeft}}; width: calc(50% - 3px); border-radius: 999px; background: {{thumbColor}}; box-shadow: 0 1px 3px rgba(0,0,0,0.2); transition: left .22s ease, background-color .22s ease"></div>
+<button type="button" class="seg" onClick="{{pick500}}" aria-pressed="{{is500}}" style="position: relative; border: 0; border-radius: 999px; background: transparent; font-family: inherit; font-size: 13px; font-weight: 600; color: {{c500}}; cursor: pointer; transition: color .2s ease">500 Hz</button>
+<button type="button" class="seg" onClick="{{pick4000}}" aria-pressed="{{is4000}}" style="position: relative; border: 0; border-radius: 999px; background: transparent; font-family: inherit; font-size: 13px; font-weight: 600; color: {{c4000}}; cursor: pointer; transition: color .2s ease">4000 Hz</button>
+</div>
+
+<div style="height: 1px; background: {{border}}; margin: 6px 4px"></div>
+
+<button type="button" class="row" style="display: flex; align-items: center; gap: 10px; width: 100%; height: 34px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; color: {{text}}; font-family: inherit; font-size: 13px; text-align: left; cursor: pointer">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path><path d="M16 17l5-5-5-5"></path><path d="M21 12H9"></path></svg>
+Salir
+</button>
+
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"bateria":{"editor":"range","default":90,"min":0,"max":100,"step":1,"unit":"%"},"oscuro":{"editor":"boolean","default":false},"$preview":{"width":520,"height":360}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { hz: 500, inicio: true };
+  }
+  renderVals() {
+    const dark = this.props.oscuro ?? false;
+    const pct = Math.max(0, Math.min(100, Math.round(this.props.bateria ?? 90)));
+    const hz = this.state.hz;
+    const inicio = this.state.inicio;
+    const t = dark
+      ? { stage: '#1C1F24', cardBg: '#2B2B2B', border: '#3D3D3D', text: '#F3F3F3', muted: '#C8C8C8', pillBg: '#3A3A3A', hover: '#383838' }
+      : { stage: '#DCE3EA', cardBg: '#FFFFFF', border: '#E3E3E3', text: '#1B1B1B', muted: '#5C5C5C', pillBg: '#EDEDED', hover: '#F2F2F2' };
+    const green = '#15803D';
+    const blue = '#2563EB';
+    return {
+      ...t,
+      bateria: pct,
+      fillW: Math.round(21 * pct) / 100,
+      battColor: dark ? '#22C55E' : '#16A34A',
+      thumbLeft: hz === 500 ? '3px' : '50%',
+      thumbColor: hz === 500 ? green : blue,
+      c500: hz === 500 ? '#FFFFFF' : t.muted,
+      c4000: hz === 4000 ? '#FFFFFF' : t.muted,
+      is500: hz === 500 ? 'true' : 'false',
+      is4000: hz === 4000 ? 'true' : 'false',
+      pick500: () => this.setState({ hz: 500 }),
+      pick4000: () => this.setState({ hz: 4000 }),
+      inicio: inicio,
+      inicioStr: inicio ? 'true' : 'false',
+      inicioTxt: inicio ? 'activado' : 'desactivado',
+      icoBg: inicio ? (dark ? '#1F3A2A' : '#DCFCE7') : 'transparent',
+      icoColor: inicio ? (dark ? '#4ADE80' : green) : t.muted,
+      badge: dark ? '#22C55E' : green,
+      toggleInicio: () => this.setState({ inicio: !this.state.inicio })
+    };
+  }
+}
+</script>
+</body>
+</html>

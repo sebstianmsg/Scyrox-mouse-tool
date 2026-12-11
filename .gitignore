@@ -1,0 +1,14 @@
+# Build output .NET
+bin/
+obj/
+*.pdb
+*.user
+
+# Config generada junto al exe en runtime
+scyroxtray.json
+
+# Varios
+.vs/
+*.swp
+Thumbs.db
+desktop.ini
