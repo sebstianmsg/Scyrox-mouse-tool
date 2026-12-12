@@ -125,29 +125,28 @@ public class TrayApp : ApplicationContext
         var newLink = ScyroxDevice.DetectLink();
         if (newLink == _link) return;
 
-        var old = _link;
         _link = newLink;
 
         if (newLink == ScyroxDevice.Link.Wired)
         {
-            // Empezo a cargar (paso a cableado).
+            // Empezo a cargar (paso a cableado): forzar 500 Hz.
+            if (_settings.LastHz != 500 && ScyroxDevice.Set(500) == ScyroxDevice.SendResult.Ok)
+            {
+                _settings.LastHz = 500;
+                _settings.Save();
+                _menu.CurrentHz = 500;
+                Notify("⚡ Cargando — bajé a 500 Hz", ToolTipIcon.Info);
+            }
+            else
+            {
+                Notify("⚡ Cargando", ToolTipIcon.Info);
+            }
             RefreshBattery();
             UpdateIconAndTooltip();
-            Notify("⚡ Cargando", ToolTipIcon.Info);
         }
         else if (newLink == ScyroxDevice.Link.Wireless)
         {
-            // Volvio a wireless. Si venia de cargar y estaba en 4000, forzar 500.
-            if (old == ScyroxDevice.Link.Wired && _settings.LastHz == 4000)
-            {
-                if (ScyroxDevice.Set(500) == ScyroxDevice.SendResult.Ok)
-                {
-                    _settings.LastHz = 500;
-                    _settings.Save();
-                    _menu.CurrentHz = 500;
-                    Notify("Desconectaste el cable — volví a 500 Hz", ToolTipIcon.Info);
-                }
-            }
+            // Volvio a wireless. Queda en 500 Hz por defecto (no se restaura 4000).
             RefreshBattery();
             UpdateIconAndTooltip();
         }
