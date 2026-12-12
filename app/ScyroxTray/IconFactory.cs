@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 
 namespace ScyroxTray;
 
-/// <summary>Carga el icono V8 embebido (v8icon.png) y lo convierte a Icon para la bandeja.</summary>
+/// <summary>Carga el icono Scyrox embebido (icon_scyrox.png) y lo convierte a Icon para la bandeja.</summary>
 public static class IconFactory
 {
     [DllImport("user32.dll", SetLastError = true)]
@@ -12,9 +12,9 @@ public static class IconFactory
     private static readonly Lazy<Bitmap> Source = new(() =>
     {
         var asm = Assembly.GetExecutingAssembly();
-        // El nombre del recurso embebido es "<RootNamespace>.v8icon.png".
+        // El nombre del recurso embebido es "<RootNamespace>.icon_scyrox.png".
         string name = asm.GetManifestResourceNames()
-            .First(n => n.EndsWith("v8icon.png", StringComparison.OrdinalIgnoreCase));
+            .First(n => n.EndsWith("icon_scyrox.png", StringComparison.OrdinalIgnoreCase));
         using var s = asm.GetManifestResourceStream(name)!;
         return new Bitmap(s);
     });

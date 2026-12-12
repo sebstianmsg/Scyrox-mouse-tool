@@ -7,6 +7,12 @@ obj/
 # Config generada junto al exe en runtime
 scyroxtray.json
 
+# Salida de publish
+dist/
+
+# Fuentes de diseño (Photoshop)
+*.psd
+
 # Varios
 .vs/
 *.swp

@@ -19,7 +19,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="v8icon.png" />
+    <EmbeddedResource Include="icon_scyrox.png" />
     <PackageReference Include="HidSharp" Version="2.1.0" />
   </ItemGroup>
 
