@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="51" height="34" viewBox="0 0 51 34">
+<!-- Botón de frecuencia 51x34; texto cambia por valor -->
+<rect width="51" height="34" rx="17" fill="#15803D"/>
+<text x="25.5" y="17" text-anchor="middle" dominant-baseline="central" font-family="'Segoe UI Variable','Segoe UI',system-ui,sans-serif" font-size="12" font-weight="600" fill="#FFFFFF">500 Hz</text>
+</svg>

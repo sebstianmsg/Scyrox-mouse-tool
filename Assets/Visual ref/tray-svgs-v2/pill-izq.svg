@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="222" height="36" viewBox="0 0 222 36">
+<!-- Valor menor a la izquierda (verde), mayor a la derecha (azul) -->
+<rect width="222" height="36" rx="18" fill="#EDEDED"/>
+<rect x="3" y="3" width="108" height="30" rx="15" fill="#15803D"/>
+<g font-family="'Segoe UI Variable','Segoe UI',system-ui,sans-serif" font-size="13" font-weight="600" text-anchor="middle" dominant-baseline="central">
+<text x="57" y="18" fill="#FFFFFF">500 Hz</text><text x="165" y="18" fill="#5C5C5C">4000 Hz</text></g>
+</svg>
