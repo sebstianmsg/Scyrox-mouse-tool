@@ -16,13 +16,31 @@ public static class ScyroxDevice
     public const int PidWired = 0xF5F6;
     public const byte ReportId = 0x08;
 
+    /// <summary>Lista canonica ordenada de frecuencias soportadas (Hz).</summary>
+    public static readonly int[] SupportedHz = { 125, 250, 500, 1000, 2000, 4000, 8000 };
+
+    /// <summary>Limite de modo cableado: frecuencias &gt; este valor quedan deshabilitadas.</summary>
+    public static readonly int WiredMaxHz = 1000;
+
     // Bytes EXACTOS del protocolo. No se generan ni modifican.
     private static readonly byte[] CmdPre =    // 0x03 DeviceOnLine / comando previo
         { 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4A };
-    private static readonly byte[] Cmd4000 =
-        { 0x07, 0x00, 0x00, 0x00, 0x02, 0x20, 0x35, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF };
-    private static readonly byte[] Cmd500 =
-        { 0x07, 0x00, 0x00, 0x00, 0x02, 0x02, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF };
+
+    // Comando 0x07 WriteFlashData por frecuencia. byte5/byte6 segun la formula del
+    // web driver de scyrox.net (byte5 = Hz<=1000 ? 1000/Hz : Hz/2000*16 ; byte6 = 0x55-byte5).
+    // Los valores van hardcodeados como constantes (no se generan en runtime) y se validan
+    // contra el checksum en AssertChecksums().
+    private static readonly Dictionary<int, byte[]> SetCommands = new()
+    {
+        [125]  = new byte[] { 0x07, 0x00, 0x00, 0x00, 0x02, 0x08, 0x4D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF },
+        [250]  = new byte[] { 0x07, 0x00, 0x00, 0x00, 0x02, 0x04, 0x51, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF },
+        [500]  = new byte[] { 0x07, 0x00, 0x00, 0x00, 0x02, 0x02, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF },
+        [1000] = new byte[] { 0x07, 0x00, 0x00, 0x00, 0x02, 0x01, 0x54, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF },
+        [2000] = new byte[] { 0x07, 0x00, 0x00, 0x00, 0x02, 0x10, 0x45, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF },
+        [4000] = new byte[] { 0x07, 0x00, 0x00, 0x00, 0x02, 0x20, 0x35, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF },
+        [8000] = new byte[] { 0x07, 0x00, 0x00, 0x00, 0x02, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF },
+    };
+
     private static readonly byte[] Cmd04Battery =
         { 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x49 };
     private static readonly byte[] Cmd08Flash =
@@ -37,8 +55,12 @@ public static class ScyroxDevice
     public static void AssertChecksums()
     {
         Check(nameof(CmdPre), CmdPre);
-        Check(nameof(Cmd4000), Cmd4000);
-        Check(nameof(Cmd500), Cmd500);
+        foreach (var hz in SupportedHz)
+        {
+            if (!SetCommands.TryGetValue(hz, out var cmd))
+                throw new InvalidOperationException($"Falta el comando 0x07 para {hz} Hz en SetCommands.");
+            Check($"Cmd{hz}", cmd);
+        }
         Check(nameof(Cmd04Battery), Cmd04Battery);
         Check(nameof(Cmd08Flash), Cmd08Flash);
 
@@ -71,7 +93,9 @@ public static class ScyroxDevice
     /// </summary>
     public static SendResult Set(int hz)
     {
-        byte[] main = hz == 4000 ? Cmd4000 : Cmd500;
+        if (!SetCommands.TryGetValue(hz, out var main))
+            throw new InvalidOperationException(
+                $"Set({hz}): frecuencia no soportada. Validas: {string.Join(", ", SupportedHz)}.");
         var dev = FindActive(out _);
         if (dev == null) return SendResult.NotFound;
 
@@ -132,7 +156,11 @@ public static class ScyroxDevice
         }
     }
 
-    /// <summary>Lee el modo real por flash (0x08). Devuelve 500/4000 o null si no coincide.</summary>
+    /// <summary>
+    /// Lee el modo real por flash (0x08). Decodifica las 7 frecuencias con
+    /// Hz = byte5 &gt;= 16 ? byte5/16*2000 : 1000/byte5, validando byte6 == 0x55-byte5
+    /// y Hz ∈ SupportedHz. Devuelve null ante cualquier mismatch (fallback al JSON).
+    /// </summary>
     public static int? ReadFlashMode()
     {
         var dev = FindActive(out _);
@@ -149,17 +177,24 @@ public static class ScyroxDevice
             var r = TryRead(stream, maxIn);
             if (r == null || r.Length < 8) return null;
 
-            return (r[6], r[7]) switch
-            {
-                (0x20, 0x35) => 4000,
-                (0x02, 0x53) => 500,
-                _ => null
-            };
+            return DecodeFlashHz(r[6], r[7]);
         }
         catch
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// Decodifica (byte5, byte6) de un ReadFlashData 0x08 a Hz. Devuelve null si
+    /// byte6 != 0x55-byte5 o el Hz resultante no esta en SupportedHz.
+    /// </summary>
+    public static int? DecodeFlashHz(byte byte5, byte byte6)
+    {
+        if (byte5 == 0) return null;
+        if (byte6 != (byte)(0x55 - byte5)) return null;
+        int hz = byte5 >= 16 ? byte5 / 16 * 2000 : 1000 / byte5;
+        return Array.IndexOf(SupportedHz, hz) >= 0 ? hz : (int?)null;
     }
 
     /// <summary>Conversion voltaje(mV) -> % (copia exacta del JS de scyrox.net).</summary>

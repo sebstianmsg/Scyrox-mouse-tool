@@ -4,13 +4,28 @@ using HidSharp.Reports;
 // Envia la secuencia de polling rate al dongle Scyrox V8.
 // Paso 2: enviar 4000 Hz, esperar confirmacion, luego 500 Hz.
 const int Vid = 0x3554;
-const int Pid = 0xF5F7;
+const int PidDongle = 0xF5F7;   // wireless
+const int PidWired = 0xF5F6;    // cableado/cargando
 const byte ReportId = 0x08;
+const int WiredMaxHz = 1000;
 
 // Comando previo (siempre igual) - 16 bytes de payload.
 byte[] cmdPre = { 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4A };
 byte[] cmd4000 = { 0x07, 0x00, 0x00, 0x00, 0x02, 0x20, 0x35, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF };
 byte[] cmd500 = { 0x07, 0x00, 0x00, 0x00, 0x02, 0x02, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF };
+
+// Lista canonica + comandos 0x07 por frecuencia (byte5 = Hz<=1000 ? 1000/Hz : Hz/2000*16 ; byte6 = 0x55-byte5).
+int[] supportedHz = { 125, 250, 500, 1000, 2000, 4000, 8000 };
+var setCommands = new Dictionary<int, byte[]>
+{
+    [125]  = new byte[] { 0x07, 0x00, 0x00, 0x00, 0x02, 0x08, 0x4D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF },
+    [250]  = new byte[] { 0x07, 0x00, 0x00, 0x00, 0x02, 0x04, 0x51, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF },
+    [500]  = new byte[] { 0x07, 0x00, 0x00, 0x00, 0x02, 0x02, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF },
+    [1000] = new byte[] { 0x07, 0x00, 0x00, 0x00, 0x02, 0x01, 0x54, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF },
+    [2000] = new byte[] { 0x07, 0x00, 0x00, 0x00, 0x02, 0x10, 0x45, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF },
+    [4000] = new byte[] { 0x07, 0x00, 0x00, 0x00, 0x02, 0x20, 0x35, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF },
+    [8000] = new byte[] { 0x07, 0x00, 0x00, 0x00, 0x02, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF },
+};
 
 // Comandos nuevos (protocolo del JS de scyrox.net).
 byte[] cmd03Online = cmdPre; // DeviceOnLine == comando previo (03 ... 4A)
@@ -19,34 +34,19 @@ byte[] cmd08Flash = { 0x08, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00
 
 // --- Verificacion de checksum de los bytes hardcodeados (assert al arrancar) ---
 VerifyChecksum("cmdPre", cmdPre);
-VerifyChecksum("cmd4000", cmd4000);
-VerifyChecksum("cmd500", cmd500);
+foreach (var hz in supportedHz) VerifyChecksum($"cmd{hz}", setCommands[hz]);
 VerifyChecksum("cmd04Battery", cmd04Battery);
 VerifyChecksum("cmd08Flash", cmd08Flash);
 Console.WriteLine("Checksums OK (reportId + suma de 16 bytes) & 0xFF == 0x55.");
 Console.WriteLine();
 
-// --- Encontrar la interfaz correcta ---
-HidDevice? target = null;
-foreach (var dev in DeviceList.Local.GetHidDevices(Vid, Pid))
+// --- Encontrar la interfaz correcta (dongle wireless primero, luego cableado) ---
+bool isWired = false;
+HidDevice? target = FindTarget(PidDongle);
+if (target == null)
 {
-    int maxOut;
-    try { maxOut = dev.GetMaxOutputReportLength(); } catch { continue; }
-    if (maxOut != 17) continue;
-
-    bool hasReport08 = false;
-    try
-    {
-        var descriptor = new ReportDescriptor(dev.GetRawReportDescriptor());
-        hasReport08 = descriptor.OutputReports.Any(r => r.ReportID == ReportId);
-    }
-    catch { }
-
-    if (hasReport08)
-    {
-        target = dev;
-        break;
-    }
+    target = FindTarget(PidWired);
+    isWired = target != null;
 }
 
 if (target == null)
@@ -57,9 +57,11 @@ if (target == null)
 }
 
 Console.WriteLine($"Interfaz objetivo: {target.DevicePath}");
+Console.WriteLine($"Enlace: {(isWired ? "cableado (PID 0xF5F6, max 1000 Hz)" : "wireless (PID 0xF5F7)")}");
 Console.WriteLine();
 
-// Modo: "4000", "500", "status", o sin argumento = ambos con pausa.
+// Modo: "<hz>" (uno de los 7), "all" (recorre los 7 y restaura), "4000"/"500",
+// "status", "diag", o sin argumento = 4000+500 con pausa.
 string mode = args.Length > 0 ? args[0] : "both";
 
 if (mode == "diag")
@@ -150,6 +152,63 @@ if (mode == "status")
     return 0;
 }
 
+if (mode == "all")
+{
+    // Guarda la frecuencia inicial para restaurarla al final.
+    int? initial = ReadFlash(target, cmd08Flash);
+    Console.WriteLine($">>> Frecuencia inicial leida (0x08): {(initial.HasValue ? initial + " Hz" : "(desconocida)")}");
+    Console.WriteLine();
+    Console.WriteLine("  Hz    esperado(b5/b6)  leido(b5/b6)   resultado");
+    Console.WriteLine("  ----  ---------------  -------------  ---------");
+
+    bool allOk = true;
+    foreach (var hz in supportedHz)
+    {
+        if (isWired && hz > WiredMaxHz)
+        {
+            Console.WriteLine($"  {hz,-4}  {ExpBytes(setCommands[hz]),-15}  (omitido)      SKIP (cableado > {WiredMaxHz} Hz)");
+            continue;
+        }
+        var row = SetAndCheck(target, hz, setCommands[hz], cmdPre, cmd08Flash);
+        Console.WriteLine($"  {hz,-4}  {ExpBytes(setCommands[hz]),-15}  {row.read,-13}  {(row.ok ? "OK" : "FAIL")}");
+        if (!row.ok) allOk = false;
+    }
+
+    // Restaurar la frecuencia inicial.
+    if (initial.HasValue && setCommands.ContainsKey(initial.Value) &&
+        !(isWired && initial.Value > WiredMaxHz))
+    {
+        Console.WriteLine();
+        Console.WriteLine($">>> Restaurando frecuencia inicial: {initial} Hz");
+        SendSequence(target, cmdPre, setCommands[initial.Value]);
+    }
+
+    Console.WriteLine();
+    Console.WriteLine(allOk ? "TODAS OK." : "HUBO FAILs — revisar antes de usar en la app.");
+    return allOk ? 0 : 2;
+}
+
+if (int.TryParse(mode, out int reqHz))
+{
+    if (!setCommands.ContainsKey(reqHz))
+    {
+        Console.WriteLine($"Frecuencia {reqHz} no soportada. Validas: {string.Join(", ", supportedHz)}.");
+        return 1;
+    }
+    if (isWired && reqHz > WiredMaxHz)
+    {
+        Console.WriteLine($"> {WiredMaxHz} Hz solo en wireless. En cableado no se puede setear {reqHz} Hz. No se envio nada.");
+        return 1;
+    }
+
+    Console.WriteLine($">>> Enviando {reqHz} Hz...");
+    var res = SetAndCheck(target, reqHz, setCommands[reqHz], cmdPre, cmd08Flash);
+    Console.WriteLine($"    esperado (byte5/byte6): {ExpBytes(setCommands[reqHz])}");
+    Console.WriteLine($"    leido    (byte5/byte6): {res.read}");
+    Console.WriteLine(res.ok ? "OK — scyrox.net deberia mostrar " + reqHz + " Hz." : "FAIL — el 0x08 no confirmo el valor.");
+    return res.ok ? 0 : 2;
+}
+
 if (mode == "4000")
 {
     Console.WriteLine(">>> Enviando 4000 Hz...");
@@ -196,6 +255,97 @@ void VerifyChecksum(string name, byte[] payload)
         if (payload[6] != expected6)
             throw new Exception($"{name}: byte6 (0x{payload[6]:X2}) != 0x55-byte5 (0x{expected6:X2}).");
     }
+}
+
+HidDevice? FindTarget(int pid)
+{
+    foreach (var dev in DeviceList.Local.GetHidDevices(Vid, pid))
+    {
+        int maxOut;
+        try { maxOut = dev.GetMaxOutputReportLength(); } catch { continue; }
+        if (maxOut != 17) continue;
+        try
+        {
+            var descriptor = new ReportDescriptor(dev.GetRawReportDescriptor());
+            if (descriptor.OutputReports.Any(r => r.ReportID == ReportId))
+                return dev;
+        }
+        catch { }
+    }
+    return null;
+}
+
+// Texto "b5/b6" esperado a partir del payload 0x07 (payload[5]=byte5, payload[6]=byte6).
+string ExpBytes(byte[] cmd) => $"{cmd[5]:X2}/{cmd[6]:X2}";
+
+// Decodifica (byte5,byte6) de un 0x08 a Hz; null si byte6 != 0x55-byte5 o Hz no soportado.
+int? DecodeFlashHz(byte b5, byte b6)
+{
+    if (b5 == 0 || b6 != (byte)(0x55 - b5)) return null;
+    int hz = b5 >= 16 ? b5 / 16 * 2000 : 1000 / b5;
+    return Array.IndexOf(supportedHz, hz) >= 0 ? hz : (int?)null;
+}
+
+// Lee la frecuencia actual via 0x08. Devuelve Hz o null.
+int? ReadFlash(HidDevice dev, byte[] cmd08)
+{
+    try
+    {
+        using var stream = dev.Open();
+        stream.WriteTimeout = 1000;
+        stream.ReadTimeout = 400;
+        int maxIn = dev.GetMaxInputReportLength();
+        WriteReport(stream, cmd08);
+        var r = SendReadQuiet(stream, maxIn);
+        if (r == null || r.Length < 8) return null;
+        return DecodeFlashHz(r[6], r[7]);
+    }
+    catch { return null; }
+}
+
+// Setea una frecuencia (0x03 -> 0x07) y relee con 0x08. Devuelve el texto "b5/b6" leido y si coincide.
+(string read, bool ok) SetAndCheck(HidDevice dev, int hz, byte[] main, byte[] pre, byte[] cmd08)
+{
+    try
+    {
+        using var stream = dev.Open();
+        stream.WriteTimeout = 1000;
+        stream.ReadTimeout = 400;
+        int maxIn = dev.GetMaxInputReportLength();
+
+        WriteReport(stream, pre);
+        SendReadQuiet(stream, maxIn);
+        Thread.Sleep(20);
+        WriteReport(stream, main);
+        SendReadQuiet(stream, maxIn);
+
+        Thread.Sleep(20);
+        WriteReport(stream, cmd08);
+        var r = SendReadQuiet(stream, maxIn);
+        if (r == null || r.Length < 8) return ("(sin lectura)", false);
+
+        string read = $"{r[6]:X2}/{r[7]:X2}";
+        bool ok = DecodeFlashHz(r[6], r[7]) == hz;
+        return (read, ok);
+    }
+    catch (Exception ex)
+    {
+        return ($"(error: {ex.Message})", false);
+    }
+}
+
+byte[]? SendReadQuiet(HidStream stream, int maxIn)
+{
+    if (maxIn <= 0) return null;
+    try
+    {
+        var buf = new byte[maxIn];
+        int n = stream.Read(buf);
+        if (n <= 0) return null;
+        if (n != buf.Length) Array.Resize(ref buf, n);
+        return buf;
+    }
+    catch { return null; }
 }
 
 bool SendSequence(HidDevice dev, byte[] pre, byte[] main)

@@ -15,16 +15,17 @@ public class TrayApp : ApplicationContext
     private ScyroxDevice.BatteryInfo? _battery;
     private bool _lowNotified;
 
+    // Runtime: lo que el mouse tiene realmente (no se persiste).
+    private int _appliedHz;
+    private bool _wiredCapped; // cableado limitado a 1000 Hz por par > 1000
+
     public TrayApp()
     {
         _settings = Settings.Load();
 
-        _menu = new MenuForm
-        {
-            CurrentHz = _settings.LastHz,
-            StartupEnabled = Startup.IsEnabled()
-        };
-        _menu.HzSelected += Apply;
+        _menu = new MenuForm { StartupEnabled = Startup.IsEnabled() };
+        _menu.ApplyHz = ApplyHz;
+        _menu.PairChanged += SavePair;
         _menu.StartupToggled += ToggleStartup;
         _menu.ExitRequested += ExitApp;
 
@@ -35,15 +36,25 @@ public class TrayApp : ApplicationContext
                 OpenMenu();
         };
 
-        // Modo real por flash (0x08); si no responde asi, el guardado en el JSON.
+        // Modo real por flash (0x08). Si devuelve un valor fuera del par, NO se escribe
+        // nada al mouse (no pisar un cambio hecho desde scyrox.net); se muestra el real.
         _link = ScyroxDevice.DetectLink();
         int? real = ScyroxDevice.ReadFlashMode();
-        if (real.HasValue && real.Value != _settings.LastHz)
+        if (real.HasValue)
         {
-            _settings.LastHz = real.Value;
-            _settings.Save();
+            _appliedHz = real.Value;
+            if (real.Value == _settings.Low || real.Value == _settings.High)
+            {
+                _settings.Active = real.Value; // reflejar el lado realmente activo
+                _settings.Save();
+            }
         }
-        _menu.CurrentHz = _settings.LastHz;
+        else
+        {
+            _appliedHz = _settings.Active; // fallback al JSON
+        }
+        _wiredCapped = _link == ScyroxDevice.Link.Wired && IsCapped(_appliedHz);
+        PushStateToMenu();
 
         // Deteccion de conexion/carga: event-driven (sin polling).
         _watcher = new DeviceWatcher();
@@ -62,40 +73,83 @@ public class TrayApp : ApplicationContext
         UpdateIconAndTooltip();
     }
 
+    private static bool IsCapped(int appliedHz) => appliedHz == ScyroxDevice.WiredMaxHz;
+
+    private void PushStateToMenu()
+    {
+        _menu.Low = _settings.Low;
+        _menu.High = _settings.High;
+        _menu.Active = _settings.Active;
+        _menu.AppliedHz = _appliedHz;
+        _menu.Wired = _link == ScyroxDevice.Link.Wired;
+        _menu.WiredCapped = _wiredCapped;
+    }
+
     private void OpenMenu()
     {
         if (_menu.Visible) { _menu.Hide(); return; }
-        _menu.CurrentHz = _settings.LastHz;
+        PushStateToMenu();
         _menu.StartupEnabled = Startup.IsEnabled();
         RefreshBattery();          // on-demand al abrir el menu
         _menu.ShowAtCursor();
     }
 
-    private void Apply(int hz)
+    /// <summary>
+    /// Aplica una frecuencia al mouse. Devuelve true solo si se confirmo (0x03 despierto,
+    /// envio OK y, si el 0x08 posterior responde, coincide). Ante fallo/dormido no cambia
+    /// AppliedHz ni Active y notifica el error.
+    /// </summary>
+    private bool ApplyHz(int hz)
     {
+        if (_link == ScyroxDevice.Link.Wired && hz > ScyroxDevice.WiredMaxHz)
+        {
+            Notify("> 1000 Hz solo en modo inalámbrico", ToolTipIcon.Warning);
+            return false;
+        }
+        if (_appliedHz == hz) return true; // ya aplicado: no reescribir (desgaste de flash)
+
         switch (ScyroxDevice.Set(hz))
         {
             case ScyroxDevice.SendResult.Ok:
-                _settings.LastHz = hz;
+                // Confirmar con 0x08 si responde; si no confirma el valor, es fallo.
+                int? confirm = ScyroxDevice.ReadFlashMode();
+                if (confirm.HasValue && confirm.Value != hz)
+                {
+                    Notify("No se pudo confirmar la frecuencia en el mouse", ToolTipIcon.Error);
+                    return false;
+                }
+                _appliedHz = hz;
+                _wiredCapped = false;
+                _settings.Active = hz;
                 _settings.Save();
-                _menu.CurrentHz = hz;
+                _menu.AppliedHz = hz;
                 UpdateIconAndTooltip();
                 _menu.Invalidate();
                 Notify($"Polling rate: {hz} Hz", ToolTipIcon.Info);
-                break;
+                return true;
 
             case ScyroxDevice.SendResult.Asleep:
                 Notify("Mouse dormido o desconectado — movelo y probá de nuevo", ToolTipIcon.Warning);
-                break;
+                return false;
 
             case ScyroxDevice.SendResult.NotFound:
                 Notify("Dongle no encontrado", ToolTipIcon.Error);
-                break;
+                return false;
 
-            case ScyroxDevice.SendResult.SendFailed:
+            default:
                 Notify("No se pudo enviar — ¿mouse encendido?", ToolTipIcon.Error);
-                break;
+                return false;
         }
+    }
+
+    /// <summary>Persiste el par elegido (Low/High/Active) desde el estado del menu.</summary>
+    private void SavePair()
+    {
+        _settings.Low = _menu.Low;
+        _settings.High = _menu.High;
+        _settings.Active = _menu.Active;
+        _settings.Save();
+        UpdateIconAndTooltip();
     }
 
     private void ToggleStartup()
@@ -129,34 +183,81 @@ public class TrayApp : ApplicationContext
 
         if (newLink == ScyroxDevice.Link.Wired)
         {
-            // Empezo a cargar (paso a cableado): forzar 500 Hz.
-            if (_settings.LastHz != 500 && ScyroxDevice.Set(500) == ScyroxDevice.SendResult.Ok)
+            // Al cablear: si Low <= 1000 se aplica Low (Active=Low); si Low > 1000 se aplica
+            // 1000 (limite cable), Active NO cambia y la UI muestra "1000 Hz (cable)".
+            bool capped = _settings.Low > ScyroxDevice.WiredMaxHz;
+            int target = capped ? ScyroxDevice.WiredMaxHz : _settings.Low;
+
+            if (_appliedHz == target)
             {
-                _settings.LastHz = 500;
-                _settings.Save();
-                _menu.CurrentHz = 500;
-                Notify("⚡ Cargando — bajé a 500 Hz", ToolTipIcon.Info);
+                _wiredCapped = capped;
+                Notify("⚡ Cargando", ToolTipIcon.Info);
+            }
+            else if (TrySetWithSettle(target))
+            {
+                _appliedHz = target;
+                _wiredCapped = capped;
+                if (!capped)
+                {
+                    _settings.Active = target; // Active = Low
+                    _settings.Save();
+                }
+                Notify(capped
+                    ? "⚡ Cargando — 1000 Hz (límite del cable)"
+                    : $"⚡ Cargando — {target} Hz", ToolTipIcon.Info);
             }
             else
             {
-                Notify("⚡ Cargando", ToolTipIcon.Info);
+                Notify("⚡ Cargando — no se pudo ajustar la frecuencia", ToolTipIcon.Error);
             }
             RefreshBattery();
-            UpdateIconAndTooltip();
         }
         else if (newLink == ScyroxDevice.Link.Wireless)
         {
-            // Volvio a wireless. Queda en 500 Hz por defecto (no se restaura 4000).
+            // Volvio a wireless: se aplica Low y Active = Low.
+            int target = _settings.Low;
+            _wiredCapped = false;
+            if (_appliedHz != target)
+            {
+                if (TrySetWithSettle(target))
+                {
+                    _appliedHz = target;
+                    _settings.Active = target;
+                    _settings.Save();
+                }
+                else
+                {
+                    Notify("No se pudo ajustar la frecuencia al reconectar", ToolTipIcon.Error);
+                }
+            }
+            else
+            {
+                _settings.Active = target;
+                _settings.Save();
+            }
             RefreshBattery();
-            UpdateIconAndTooltip();
         }
         else
         {
             // Desconectado.
             _battery = null;
-            UpdateIconAndTooltip();
         }
+
+        PushStateToMenu();
+        UpdateIconAndTooltip();
         _menu.Invalidate();
+    }
+
+    /// <summary>
+    /// Escribe una frecuencia tras un asentamiento del enlace: espera ~500 ms antes del
+    /// primer intento y reintenta una vez a los 1000 ms si falla (carrera al cambiar el PID).
+    /// </summary>
+    private static bool TrySetWithSettle(int hz)
+    {
+        Thread.Sleep(500);
+        if (ScyroxDevice.Set(hz) == ScyroxDevice.SendResult.Ok) return true;
+        Thread.Sleep(1000);
+        return ScyroxDevice.Set(hz) == ScyroxDevice.SendResult.Ok;
     }
 
     // ---- bateria / tooltip / icono ----
@@ -200,15 +301,19 @@ public class TrayApp : ApplicationContext
         string tip;
         if (_link == ScyroxDevice.Link.None)
         {
-            tip = "Scyrox V8 — desconectado";
+            tip = "Scyrox V8 | desconectado";
         }
         else
         {
-            tip = $"Scyrox V8 — {_settings.LastHz} Hz";
+            // El tooltip muestra AppliedHz (lo real), no la preferencia Active.
+            tip = _wiredCapped
+                ? $"Scyrox V8 | {_appliedHz} Hz (cable)"
+                : $"Scyrox V8 | {_appliedHz} Hz";
+            if (_appliedHz == 8000) tip += " (alto consumo)";
             if (_battery != null)
             {
-                tip += $" — 🔋 {_battery.Percent}%";
-                if (_battery.Charging) tip += " ⚡ cargando";
+                tip += $" | 🔋 {_battery.Percent}%";
+                if (_battery.Charging) tip += " ⚡";
             }
         }
         if (tip.Length > 63) tip = tip.Substring(0, 63);
