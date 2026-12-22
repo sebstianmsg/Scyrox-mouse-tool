@@ -32,12 +32,27 @@ byte[] cmd03Online = cmdPre; // DeviceOnLine == comando previo (03 ... 4A)
 byte[] cmd04Battery = { 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x49 };
 byte[] cmd08Flash = { 0x08, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x43 };
 
+// Comando 0x01 (EncryptionData / handshake). Desafio FIJO propio (12-34-56-78).
+byte[] cmd01Model = { 0x01, 0x00, 0x00, 0x00, 0x08, 0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30 };
+
+// Tabla de modelos por par (cid, mid). cid siempre 0x3E; par ausente -> UnknownModel.
+const string UnknownModel = "Scyrox Mouse";
+var models = new Dictionary<(byte cid, byte mid), string>
+{
+    [(0x3E, 0x01)] = "Scyrox V8",
+    [(0x3E, 0x02)] = "Scyrox V6",
+};
+
 // --- Verificacion de checksum de los bytes hardcodeados (assert al arrancar) ---
 VerifyChecksum("cmdPre", cmdPre);
 foreach (var hz in supportedHz) VerifyChecksum($"cmd{hz}", setCommands[hz]);
 VerifyChecksum("cmd04Battery", cmd04Battery);
 VerifyChecksum("cmd08Flash", cmd08Flash);
+VerifyChecksum("cmd01Model", cmd01Model);
 Console.WriteLine("Checksums OK (reportId + suma de 16 bytes) & 0xFF == 0x55.");
+
+// --- Autotest de ParseModel contra las 5 tramas de prueba (falla si alguna no coincide) ---
+RunModelSelfTest();
 Console.WriteLine();
 
 // --- Encontrar la interfaz correcta (dongle wireless primero, luego cableado) ---
@@ -63,6 +78,58 @@ Console.WriteLine();
 // Modo: "<hz>" (uno de los 7), "all" (recorre los 7 y restaura), "4000"/"500",
 // "status", "diag", o sin argumento = 4000+500 con pausa.
 string mode = args.Length > 0 ? args[0] : "both";
+
+if (mode == "model")
+{
+    // Envia el 0x01, lee descartando tramas con [1] != 0x01, e interpreta el modelo.
+    // NO escribe nada en la configuracion del mouse.
+    Console.WriteLine(">>> 0x01 Modelo");
+    byte[]? raw = null;
+    try
+    {
+        using var stream = target.Open();
+        stream.WriteTimeout = 1000;
+        stream.ReadTimeout = 300;
+        int maxIn = target.GetMaxInputReportLength();
+
+        WriteReport(stream, cmd01Model);
+
+        var deadline = DateTime.UtcNow.AddMilliseconds(1000);
+        while (DateTime.UtcNow < deadline)
+        {
+            var r = SendReadQuiet(stream, maxIn);
+            if (r == null) break;
+            if (r.Length > 1 && r[1] != 0x01) continue;
+            raw = r;
+            break;
+        }
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"    fallo: {ex.Message}");
+        return 1;
+    }
+
+    if (raw == null)
+    {
+        Console.WriteLine("    sin respuesta (no llego una trama 0x01 dentro de 1 s).");
+        return 1;
+    }
+
+    Console.WriteLine($"    trama: {BitConverter.ToString(raw)}");
+    var info = ParseModelLocal(raw);
+    if (info.status == "BadChecksum")
+    {
+        Console.WriteLine("    checksum invalido (longitud < 17 o (0x08 + suma raw[1..16]) & 0xFF != 0x55).");
+        return 1;
+    }
+
+    Console.WriteLine($"    cid  (raw[10]) = 0x{info.cid:X2}");
+    Console.WriteLine($"    mid  (raw[11]) = 0x{info.mid:X2}");
+    Console.WriteLine($"    type (raw[12]) = 0x{info.type:X2}");
+    Console.WriteLine($"    modelo = {info.name}");
+    return 0;
+}
 
 if (mode == "diag")
 {
@@ -255,6 +322,50 @@ void VerifyChecksum(string name, byte[] payload)
         if (payload[6] != expected6)
             throw new Exception($"{name}: byte6 (0x{payload[6]:X2}) != 0x55-byte5 (0x{expected6:X2}).");
     }
+}
+
+// Funcion pura: decodifica una trama 0x01 (buffer con reportId en [0]).
+// Longitud < 17 o checksum != 0x55 -> status "BadChecksum". Indices 6-9 no se validan.
+(string status, string name, byte cid, byte mid, byte type) ParseModelLocal(byte[] raw)
+{
+    if (raw == null || raw.Length < 17)
+        return ("BadChecksum", UnknownModel, 0, 0, 0);
+
+    int sum = 0;
+    for (int i = 1; i <= 16; i++) sum += raw[i];
+    if (((0x08 + sum) & 0xFF) != 0x55)
+        return ("BadChecksum", UnknownModel, 0, 0, 0);
+
+    byte cid = raw[10], mid = raw[11], type = raw[12];
+    string name = models.TryGetValue((cid, mid), out var m) ? m : UnknownModel;
+    return ("Ok", name, cid, mid, type);
+}
+
+// Corre ParseModel contra las 5 tramas de prueba; tira excepcion (y detiene la app) si alguna falla.
+void RunModelSelfTest()
+{
+    var cases = new (byte[] raw, string expStatus, string expName)[]
+    {
+        (Hex("08-01-00-00-00-08-84-BF-7A-F2-3E-01-05-00-00-00-51"), "Ok", "Scyrox V8"), // captura real wireless (type 0x05)
+        (Hex("08-01-00-00-00-08-84-BF-7A-F2-3E-01-02-00-00-00-54"), "Ok", "Scyrox V8"), // captura real cable (type 0x02)
+        (Hex("08-01-00-00-00-08-84-C0-7A-F2-3E-02-05-00-00-00-4F"), "Ok", "Scyrox V6"),
+        (Hex("08-01-00-00-00-08-84-C0-7A-F2-3E-02-05-00-00-00-50"), "BadChecksum", UnknownModel), // V6 con ultimo byte cambiado
+        (Hex("08-01-00-00-00-08-84-C0-7A-F2-3E-02-05-00"),          "BadChecksum", UnknownModel), // < 17 bytes
+        (Hex("08-01-00-00-00-08-84-C0-7A-F2-3E-09-05-00-00-00-48"), "Ok", UnknownModel),          // par desconocido
+    };
+
+    for (int i = 0; i < cases.Length; i++)
+    {
+        var (raw, expStatus, expName) = cases[i];
+        var r = ParseModelLocal(raw);
+        if (r.status != expStatus || r.name != expName)
+            throw new Exception(
+                $"Autotest ParseModel trama {i + 1}: esperado ({expStatus}, {expName}), " +
+                $"obtenido ({r.status}, {r.name}).");
+    }
+    Console.WriteLine($"Autotest ParseModel OK ({cases.Length} tramas).");
+
+    static byte[] Hex(string s) => s.Split('-').Select(h => Convert.ToByte(h, 16)).ToArray();
 }
 
 HidDevice? FindTarget(int pid)

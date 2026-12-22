@@ -46,8 +46,31 @@ public static class ScyroxDevice
     private static readonly byte[] Cmd08Flash =
         { 0x08, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x43 };
 
+    // Comando 0x01 (EncryptionData / handshake). Desafio FIJO propio (12-34-56-78);
+    // scyrox.net manda 4 bytes aleatorios en esa posicion. Payload hardcodeado, validado
+    // en AssertChecksums(): (0x08 + suma de los 16 bytes) & 0xFF == 0x55.
+    private static readonly byte[] Cmd01Model =
+        { 0x01, 0x00, 0x00, 0x00, 0x08, 0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30 };
+
+    // Tabla de modelos por par (cid, mid). cid siempre 0x3E; mid distingue el modelo.
+    // Par ausente -> "Scyrox Mouse". Agregar un modelo = una linea mas aca.
+    private static readonly Dictionary<(byte cid, byte mid), string> Models = new()
+    {
+        [(0x3E, 0x01)] = "Scyrox V8",
+        [(0x3E, 0x02)] = "Scyrox V6",
+    };
+    public const string UnknownModel = "Scyrox Mouse";
+
     public enum Link { None, Wireless, Wired }
     public enum SendResult { Ok, NotFound, Asleep, SendFailed }
+
+    public enum ModelStatus { Ok, NoResponse, BadChecksum, NotFound }
+
+    // Raw = trama completa recibida (con reportId en [0]), o null si no hubo respuesta.
+    // Cid/Mid/Type validos solo si Status == Ok. Name siempre resuelto
+    // (modelo detectado, o UnknownModel si Status != Ok o el par es desconocido).
+    public sealed record ModelInfo(
+        ModelStatus Status, string Name, byte Cid, byte Mid, byte Type, byte[]? Raw);
 
     public sealed record BatteryInfo(int Percent, bool Charging, bool Connected);
 
@@ -63,6 +86,7 @@ public static class ScyroxDevice
         }
         Check(nameof(Cmd04Battery), Cmd04Battery);
         Check(nameof(Cmd08Flash), Cmd08Flash);
+        Check(nameof(Cmd01Model), Cmd01Model);
 
         static void Check(string name, byte[] p)
         {
@@ -121,6 +145,63 @@ public static class ScyroxDevice
         catch
         {
             return SendResult.SendFailed;
+        }
+    }
+
+    /// <summary>
+    /// Funcion pura: decodifica una trama de respuesta al 0x01 (buffer con reportId en [0]).
+    /// Longitud &lt; 17 o checksum ((0x08 + suma de raw[1..16]) &amp; 0xFF) != 0x55 -&gt; BadChecksum.
+    /// cid/mid/type de raw[10]/[11]/[12]; el nombre sale de Models (par ausente -&gt; UnknownModel).
+    /// Los indices 6-9 (valor calculado por el dispositivo) no se validan.
+    /// </summary>
+    public static ModelInfo ParseModel(byte[] raw)
+    {
+        if (raw == null || raw.Length < 17)
+            return new ModelInfo(ModelStatus.BadChecksum, UnknownModel, 0, 0, 0, raw);
+
+        int sum = 0;
+        for (int i = 1; i <= 16; i++) sum += raw[i];
+        if (((0x08 + sum) & 0xFF) != 0x55)
+            return new ModelInfo(ModelStatus.BadChecksum, UnknownModel, 0, 0, 0, raw);
+
+        byte cid = raw[10], mid = raw[11], type = raw[12];
+        string name = Models.TryGetValue((cid, mid), out var m) ? m : UnknownModel;
+        return new ModelInfo(ModelStatus.Ok, name, cid, mid, type, raw);
+    }
+
+    /// <summary>
+    /// Consulta el modelo con el comando 0x01. Envia Cmd01Model y lee descartando las
+    /// tramas cuyo indice 1 != 0x01 (respuestas de otros comandos), con timeout total
+    /// acotado (max 1 s por intento). Sin interfaz -&gt; NotFound; sin trama 0x01 -&gt; NoResponse.
+    /// </summary>
+    public static ModelInfo QueryModel()
+    {
+        var dev = FindActive(out _);
+        if (dev == null)
+            return new ModelInfo(ModelStatus.NotFound, UnknownModel, 0, 0, 0, null);
+
+        try
+        {
+            using var stream = dev.Open();
+            stream.WriteTimeout = 1000;
+            stream.ReadTimeout = 300;
+            int maxIn = dev.GetMaxInputReportLength();
+
+            WriteReport(stream, Cmd01Model);
+
+            var deadline = DateTime.UtcNow.AddMilliseconds(1000);
+            while (DateTime.UtcNow < deadline)
+            {
+                var r = TryRead(stream, maxIn);
+                if (r == null) break;              // timeout de lectura / sin datos
+                if (r.Length > 1 && r[1] != 0x01) continue; // respuesta de otro comando
+                return ParseModel(r);
+            }
+            return new ModelInfo(ModelStatus.NoResponse, UnknownModel, 0, 0, 0, null);
+        }
+        catch
+        {
+            return new ModelInfo(ModelStatus.NoResponse, UnknownModel, 0, 0, 0, null);
         }
     }
 

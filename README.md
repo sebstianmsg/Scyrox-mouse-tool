@@ -75,7 +75,8 @@ ellas al instante; muestra la **batería real** y detecta la **carga**.
 | **Batería real** | Comando `0x04`: voltaje (mV) → % con la tabla exacta de scyrox.net. |
 | **Detección de carga** | Al conectar el cable, el mouse pasa a modo cableado (PID `0xF5F6`); se muestra el **rayo** en el panel y en el ícono. |
 | **Auto-bajar al cablear** | Al conectar el cable: si el **menor del par** es ≤ 1000 Hz, se aplica ese valor; si el par es todo > 1000 Hz, se aplica **1000 Hz** ("1000 Hz (cable)"). Al volver a wireless se reaplica el menor del par. |
-| **Tooltip** | `Scyrox V8 | 4000 Hz | 🔋 97% ⚡` (muestra la frecuencia **real**; agrega "(cable)" si está capado y "(alto consumo)" a 8000 Hz). |
+| **Tooltip** | `Scyrox V8 | 4000 Hz | 🔋 97% ⚡` (el nombre es el **modelo detectado**; muestra la frecuencia **real**; agrega "(cable)" si está capado y "(alto consumo)" a 8000 Hz). |
+| **Detección de modelo** | Comando `0x01`: identifica el modelo real (V8/V6) por el par `(cid, mid)` de la respuesta. El nombre aparece en el tooltip y en las notificaciones; por defecto `"Scyrox Mouse"` hasta la primera respuesta válida. No afecta Hz ni batería (ver más abajo). |
 | **Aviso batería baja** | Notificación única cuando baja de 15%; se rearma al subir o al cargar. |
 | **Modo real al iniciar** | Lee el polling actual por flash (`0x08 ReadFlashData`); si da un valor fuera del par (cambiado desde scyrox.net) **no escribe nada** y muestra el real. Si no responde, usa `scyroxtray.json`. |
 | **Cuidado del flash** | `0x07` escribe en la memoria del mouse: nunca se reescribe si ya está en el valor pedido, y los eventos de cable tienen debounce de ~1 s. |
@@ -128,6 +129,34 @@ Nunca se escribe en el mouse ni en la consumer (`0x0C/0x01`).
   así que `byteN del JS == inBuf[N+1]`. Conectado = `inBuf[6]`;
   cargando = `inBuf[7]`; voltaje mV = `(inBuf[8] << 8) + inBuf[9]`.
 
+### Detección de modelo (`0x01`)
+
+Comando `0x01` (EncryptionData / handshake). Se envía un **desafío fijo propio**
+(`12-34-56-78`; scyrox.net manda 4 bytes aleatorios en esa posición) y la respuesta
+trae el modelo. Payload hardcodeado y validado por el mismo *assert* de checksum.
+
+- La respuesta identifica el modelo por el par **`(cid, mid)`**: `cid = inBuf[10]`,
+  `mid = inBuf[11]`, `type = inBuf[12]`. El `type` **no** participa en la decisión
+  (vale `0x05` en wireless y `0x02` con cable para el mismo mouse).
+- Tabla de modelos (agregar un modelo = una línea más):
+
+  | cid  | mid  | Modelo        |
+  |------|------|---------------|
+  | 0x3E | 0x01 | Scyrox V8     |
+  | 0x3E | 0x02 | Scyrox V6     |
+  | *otro par* | — | `Scyrox Mouse` (desconocido) |
+
+- Checksum de la respuesta: `(0x08 + suma de inBuf[1..16]) & 0xFF == 0x55`.
+  Longitud < 17 o checksum ≠ `0x55` → se descarta. Los índices 6–9 (valor que el
+  dispositivo calcula a partir del desafío) **no** se validan.
+- La detección corre **después** de aplicar los Hz y se reintenta de forma diferida
+  cuando el mouse vuelve a estar online, así nunca bloquea ni demora el cambio de Hz
+  ni la lectura de batería. El modelo detectado vale solo para la sesión (no se persiste).
+
+> **Limitación:** el `mid` podría venir del **dongle** y no del mouse. Usar un V6 con
+> el dongle de un V8 (o viceversa) podría mostrar el modelo del dongle. Es un efecto
+> solo **visual** (nombre en tooltip/notificación); no afecta Hz ni batería.
+
 ## Build
 
 Requiere el **SDK de .NET** (probado con SDK 11, target `net10.0-windows`).
@@ -171,7 +200,13 @@ el Explorador (`Stop-Process -Name explorer -Force`) o con un reinicio.
   dotnet run --project tools\HidSend\HidSend.csproj -c Release -- all      # recorre las 7 y restaura la inicial
   dotnet run --project tools\HidSend\HidSend.csproj -c Release -- diag    # 0x03 online, 0x04 batería, 0x08 flash
   dotnet run --project tools\HidSend\HidSend.csproj -c Release -- status  # dump crudo del 0x03
+  dotnet run --project tools\HidSend\HidSend.csproj -c Release -- model   # 0x01: trama cruda, cid/mid/type y modelo
   ```
+  - `model` envía el `0x01`, imprime la trama cruda, `cid`/`mid`/`type` y el nombre
+    del modelo. **No escribe nada** en la configuración del mouse. Checksum inválido
+    o sin respuesta → imprime el motivo y sale con código ≠ 0. Al arrancar corre un
+    **autotest** de la decodificación contra tramas capturadas (V8 wireless/cable, V6
+    y par desconocido) y falla si alguna no coincide.
   - Acepta solo los **7 valores**; cualquier otro los lista y no envía nada.
   - Tras setear, **relee con `0x08`** e imprime `byte5/byte6` esperado vs. leído con `OK`/`FAIL`.
   - `all` recorre las 7 en orden, imprime una tabla `Hz / esperado / leído / OK-FAIL`
@@ -182,12 +217,17 @@ el Explorador (`Stop-Process -Name explorer -Force`) o con un reinicio.
     del mouse/dongle: si alguna frecuencia da `FAIL`, el protocolo cambió y hay que
     re-capturar los bytes antes de usar la app.
 
-## Adaptar al Scyrox V6 (pendiente / futuro)
+## Compatibilidad V8 / V6
 
-La app está **hardcodeada** para el V8: PIDs `0xF5F7`/`0xF5F6`, los bytes de
-polling del firmware 2.22 (7 frecuencias, hasta 8000 Hz en wireless). Es muy probable
-que el **V6 use otro PID y/o otra estructura de comandos**, así que tal cual
-**no funcionaría**. Pasos para verificarlo y, si da, generalizar:
+La app **detecta y nombra** el V6 (par `(0x3E, 0x02)` → "Scyrox V6") además del V8:
+el tooltip y las notificaciones muestran el modelo real. La **identificación** por
+`0x01` funciona para ambos.
+
+El resto de la app sigue **hardcodeado** para el V8: PIDs `0xF5F7`/`0xF5F6` y los bytes
+de polling del firmware 2.22 (7 frecuencias, hasta 8000 Hz en wireless). Es probable
+que el **V6 use otro PID y/o otra estructura de comandos de polling**, así que el
+**cambio de Hz / batería** tal cual podría **no funcionar** en un V6. Pasos para
+verificarlo y, si da, generalizar:
 
 1. **Enumerar** en la PC con el V6: correr `tools/HidList` y anotar VID/PID y
    la interfaz de control (la que tenga `MaxOutput == 17` y reportId `0x08`,

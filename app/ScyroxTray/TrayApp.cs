@@ -19,6 +19,11 @@ public class TrayApp : ApplicationContext
     private int _appliedHz;
     private bool _wiredCapped; // cableado limitado a 1000 Hz por par > 1000
 
+    // Modelo detectado (0x01). Solo en memoria; default hasta la primera respuesta valida.
+    private string _modelName = ScyroxDevice.UnknownModel;
+    private bool _modelPending;   // hay que (re)detectar el modelo
+    private bool _wasOnline;      // estado online previo (para 1 intento por transicion offline->online)
+
     public TrayApp()
     {
         _settings = Settings.Load();
@@ -66,10 +71,12 @@ public class TrayApp : ApplicationContext
 
         // Unica tarea en segundo plano: refrescar bateria cada 5 min.
         _batteryTimer = new System.Windows.Forms.Timer { Interval = 5 * 60 * 1000 };
-        _batteryTimer.Tick += (_, _) => RefreshBattery();
+        _batteryTimer.Tick += (_, _) => { RefreshBattery(); MaybeDetectModelDeferred(); };
         _batteryTimer.Start();
 
+        _modelPending = true;      // detectar el modelo al iniciar
         RefreshBattery();          // lectura inicial
+        MaybeDetectModelDeferred();// si el mouse esta online, detecta el modelo ya
         UpdateIconAndTooltip();
     }
 
@@ -92,6 +99,7 @@ public class TrayApp : ApplicationContext
         _menu.StartupEnabled = Startup.IsEnabled();
         RefreshBattery();          // on-demand al abrir el menu
         _menu.ShowAtCursor();
+        MaybeDetectModelDeferred();// despues de mostrar: no demora la apertura
     }
 
     /// <summary>
@@ -181,6 +189,10 @@ public class TrayApp : ApplicationContext
 
         _link = newLink;
 
+        // Conexion / cambio de PID / desconexion: hay que (re)detectar el modelo.
+        _modelPending = true;
+        _wasOnline = false;
+
         if (newLink == ScyroxDevice.Link.Wired)
         {
             // Al cablear: si Low <= 1000 se aplica Low (Active=Low); si Low > 1000 se aplica
@@ -243,6 +255,11 @@ public class TrayApp : ApplicationContext
             _battery = null;
         }
 
+        // Deteccion activa tras aplicar los Hz (solo si hay enlace). No bloquea el cambio
+        // de Hz ni la bateria: ya se hicieron arriba.
+        if (newLink != ScyroxDevice.Link.None)
+            TryDetectModelAfterHz();
+
         PushStateToMenu();
         UpdateIconAndTooltip();
         _menu.Invalidate();
@@ -258,6 +275,46 @@ public class TrayApp : ApplicationContext
         if (ScyroxDevice.Set(hz) == ScyroxDevice.SendResult.Ok) return true;
         Thread.Sleep(1000);
         return ScyroxDevice.Set(hz) == ScyroxDevice.SendResult.Ok;
+    }
+
+    // ---- deteccion de modelo (0x01) ----
+
+    /// <summary>
+    /// Aplica el resultado de una deteccion: solo ante Status == Ok reemplaza el nombre
+    /// visible (incluido el caso par desconocido -> "Scyrox Mouse"), apaga _modelPending y
+    /// refresca el tooltip. Ante NoResponse/BadChecksum/NotFound conserva el nombre actual.
+    /// </summary>
+    private bool ApplyModelResult(ScyroxDevice.ModelInfo info)
+    {
+        if (info.Status != ScyroxDevice.ModelStatus.Ok) return false;
+        _modelName = info.Name;
+        _modelPending = false;
+        UpdateIconAndTooltip();
+        return true;
+    }
+
+    /// <summary>
+    /// Deteccion activa tras aplicar los Hz: el settle de ~500 ms ya lo hizo TrySetWithSettle,
+    /// asi que intenta de una y reintenta 1 vez. Corre en el hilo de UI, sin timers nuevos.
+    /// </summary>
+    private void TryDetectModelAfterHz()
+    {
+        if (ApplyModelResult(ScyroxDevice.QueryModel())) return;
+        Thread.Sleep(500);
+        ApplyModelResult(ScyroxDevice.QueryModel());
+    }
+
+    /// <summary>
+    /// Reintento diferido: un solo intento de QueryModel() en la transicion offline->online,
+    /// montado sobre el ultimo RefreshBattery(). Si el mouse nunca responde (p. ej. con cable),
+    /// la UI no paga un timeout en cada refresco.
+    /// </summary>
+    private void MaybeDetectModelDeferred()
+    {
+        bool online = _battery?.Connected == true; // null = offline
+        if (_modelPending && !_wasOnline && online)
+            ApplyModelResult(ScyroxDevice.QueryModel());
+        _wasOnline = online;
     }
 
     // ---- bateria / tooltip / icono ----
@@ -301,14 +358,14 @@ public class TrayApp : ApplicationContext
         string tip;
         if (_link == ScyroxDevice.Link.None)
         {
-            tip = "Scyrox V8 | desconectado";
+            tip = $"{_modelName} | desconectado";
         }
         else
         {
             // El tooltip muestra AppliedHz (lo real), no la preferencia Active.
             tip = _wiredCapped
-                ? $"Scyrox V8 | {_appliedHz} Hz (cable)"
-                : $"Scyrox V8 | {_appliedHz} Hz";
+                ? $"{_modelName} | {_appliedHz} Hz (cable)"
+                : $"{_modelName} | {_appliedHz} Hz";
             if (_appliedHz == 8000) tip += " (alto consumo)";
             if (_battery != null)
             {
@@ -322,7 +379,7 @@ public class TrayApp : ApplicationContext
 
     private void Notify(string text, ToolTipIcon icon)
     {
-        _tray.BalloonTipTitle = "Scyrox V8";
+        _tray.BalloonTipTitle = _modelName;
         _tray.BalloonTipText = text;
         _tray.BalloonTipIcon = icon;
         _tray.ShowBalloonTip(2000);
