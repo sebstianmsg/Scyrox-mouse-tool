@@ -22,6 +22,9 @@ public class TrayApp : ApplicationContext
     // Modelo detectado (0x01). Solo en memoria; default hasta la primera respuesta valida.
     private string _modelName = ScyroxDevice.UnknownModel;
     private bool _modelPending;   // hay que (re)detectar el modelo
+    // DPI, LOD y Sleep: siempre se leen del mouse, no se persisten.
+    private MouseSettings? _mouseSettings;   // null: sin lectura valida, no se escribe
+    private bool _settingsWritable;          // modelo confirmado y validado
     private bool _wasOnline;      // estado online previo (para 1 intento por transicion offline->online)
 
     public TrayApp()
@@ -31,6 +34,8 @@ public class TrayApp : ApplicationContext
         _menu = new MenuForm { StartupEnabled = Startup.IsEnabled() };
         _menu.ApplyHz = ApplyHz;
         _menu.PairChanged += SavePair;
+        _menu.SettingsRequested += LoadSettings;
+        _menu.OptionSelected += ApplyOption;
         _menu.StartupToggled += ToggleStartup;
         _menu.ExitRequested += ExitApp;
 
@@ -160,6 +165,100 @@ public class TrayApp : ApplicationContext
         UpdateIconAndTooltip();
     }
 
+    // ---- DPI, LOD y Sleep ----
+
+    /// <summary>
+    /// Lee los valores del mouse al abrir el panel. Si falla, las filas quedan sin marcar y se
+    /// reintenta al volver a abrirlo. Con el modelo pendiente, hace un intento de deteccion.
+    /// </summary>
+    private void LoadSettings()
+    {
+        _mouseSettings = null;
+        var result = ScyroxDevice.ReadSettings();
+        if (result.Status == ScyroxDevice.SettingsStatus.Ok)
+        {
+            _mouseSettings = result.Settings;
+            if (_modelPending) ApplyModelResult(ScyroxDevice.QueryModel());
+        }
+        PushSettingsToMenu();
+    }
+
+    private bool CanWrite(SettingRow row) =>
+        _mouseSettings != null && _settingsWritable && ScyroxDevice.IsRowWritable(row, _link);
+
+    private void PushSettingsToMenu()
+    {
+        _menu.DpiEnabled = CanWrite(SettingRow.Dpi);
+        _menu.LodEnabled = CanWrite(SettingRow.Lod);
+        _menu.SleepEnabled = CanWrite(SettingRow.Sleep);
+        _menu.SetSettings(_mouseSettings);
+    }
+
+    /// <summary>Aplica una opcion del panel. Se marca solo despues de que el mouse la confirme.</summary>
+    private void ApplyOption(SettingRow row, int value)
+    {
+        if (!CanWrite(row)) return;
+
+        var (result, text) = row switch
+        {
+            SettingRow.Dpi => (ScyroxDevice.SetDpi(value), $"DPI: {value}"),
+            SettingRow.Lod => (ScyroxDevice.SetLod(value), FormattableString.Invariant($"LOD: {value / 10.0} mm")),
+            _ => (ScyroxDevice.SetSleep(value), $"Sleep: {value} min"),
+        };
+
+        if (result.Status == ScyroxDevice.SettingsStatus.Ok)
+        {
+            _mouseSettings = result.Settings;
+            PushSettingsToMenu();
+            if (result.Wrote) Notify(text, ToolTipIcon.Info);
+            return;
+        }
+
+        bool reload = false; // tras una escritura sin confirmar no se sabe que quedo en el mouse
+        switch (result.Status)
+        {
+            case ScyroxDevice.SettingsStatus.Asleep: // no se escribio nada: lo leido sigue valiendo
+                Notify("Mouse dormido o desconectado — movelo y probá de nuevo", ToolTipIcon.Warning);
+                return;
+            case ScyroxDevice.SettingsStatus.NotFound:
+                Notify("Dongle no encontrado", ToolTipIcon.Error);
+                break;
+            case ScyroxDevice.SettingsStatus.NotWritable:
+                _settingsWritable = false;
+                Notify("Este mouse no permite cambiar ese ajuste desde la app", ToolTipIcon.Warning);
+                break;
+            case ScyroxDevice.SettingsStatus.SleepReverted:
+                reload = true;
+                Notify("No se pudo cambiar Sleep — se restauró el valor anterior", ToolTipIcon.Error);
+                break;
+            case ScyroxDevice.SettingsStatus.SleepPartial:
+                reload = true;
+                Notify("Sleep quedó a medias y no se pudo restaurar — volvé a elegir un valor", ToolTipIcon.Error);
+                break;
+            case ScyroxDevice.SettingsStatus.NotConfirmed:
+                reload = true;
+                Notify("No se pudo confirmar el cambio en el mouse", ToolTipIcon.Error);
+                break;
+            case ScyroxDevice.SettingsStatus.SendFailed:
+                reload = true;
+                Notify("No se pudo enviar — ¿mouse encendido?", ToolTipIcon.Error);
+                break;
+            default: // NoResponse, BadData: fallo la lectura previa, no se escribio nada
+                Notify("No se pudo leer el mouse — no se cambió nada", ToolTipIcon.Error);
+                break;
+        }
+
+        if (reload)
+        {
+            LoadSettings();
+        }
+        else
+        {
+            _mouseSettings = null;
+            PushSettingsToMenu();
+        }
+    }
+
     private void ToggleStartup()
     {
         try
@@ -190,8 +289,11 @@ public class TrayApp : ApplicationContext
         _link = newLink;
 
         // Conexion / cambio de PID / desconexion: hay que (re)detectar el modelo.
+        // Hasta confirmarlo no se escribe DPI, LOD ni Sleep, aunque _modelName se conserve.
         _modelPending = true;
         _wasOnline = false;
+        _settingsWritable = false;
+        _mouseSettings = null;
 
         if (newLink == ScyroxDevice.Link.Wired)
         {
@@ -261,6 +363,7 @@ public class TrayApp : ApplicationContext
             TryDetectModelAfterHz();
 
         PushStateToMenu();
+        PushSettingsToMenu();
         UpdateIconAndTooltip();
         _menu.Invalidate();
     }
@@ -289,6 +392,7 @@ public class TrayApp : ApplicationContext
         if (info.Status != ScyroxDevice.ModelStatus.Ok) return false;
         _modelName = info.Name;
         _modelPending = false;
+        _settingsWritable = ScyroxDevice.IsSettingsWritable(info);
         UpdateIconAndTooltip();
         return true;
     }

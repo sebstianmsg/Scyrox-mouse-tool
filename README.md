@@ -3,7 +3,8 @@
 App mínima de bandeja del sistema (Windows) para el mouse **Scyrox V8**
 (firmware v2.22, dongle 8K): elegís **dos frecuencias** de una lista fija de 7
 (125 · 250 · 500 · 1000 · 2000 · 4000 · 8000 Hz) para la píldora y cambiás entre
-ellas al instante; muestra la **batería real** y detecta la **carga**.
+ellas al instante; muestra la **batería real** y detecta la **carga**. Desde el panel
+**Settings** también cambiás el **DPI**, el **LOD** y el **Sleep** del mouse.
 
 - Sin ventana: solo un ícono (el logo **V8**) al lado del reloj.
 - **0% CPU en reposo**: la detección de conexión/carga es *event-driven*
@@ -15,23 +16,29 @@ ellas al instante; muestra la **batería real** y detecta la **carga**.
 **Modo normal** (tarjeta cerrada):
 
 ```
- ⚙ ^                    90% ⚡ 🔋   <- engranaje+flecha (izq); batería (+⚡ si carga) a la der
+ ⚙ Settings ^           90% ⚡ 🔋   <- botón Settings (izq); batería (+⚡ si carga) a la der
  ─────────────────────────────
  [   500 Hz    |    4000 Hz   ]    <- píldora: menor=verde (izq), mayor=azul (der)
  ─────────────────────────────
  ⏻                        ⎋ Salir
 ```
 
-**Modo edición** (el engranaje despliega el panel hacia arriba; la flecha gira):
+**Modo edición** (el botón Settings despliega el panel hacia arriba; la flecha gira):
 
 ```
  ┌───────────────────────────┐
- │ Polling Rate              │
- │ [125][250][500][1000]     │   <- grilla de 7 botones
- │ [2000][4000][8000]        │
+ │ Settings                  │
+ │ Polling [125][250][500][1000]
+ │ Rate    [2000][4000][8000]│   <- par de la píldora
+ │ ───────────────────────── │
+ │ DPI     [400][800][1600][3200]
+ │ ───────────────────────── │
+ │ LOD     [0.7][1][2] mm    │
+ │ ───────────────────────── │
+ │ Sleep   [1][5][10][30] min│
  └───────────────────────────┘
           (8 px de separación)
- ⚙ v                    90% 🔋
+ ⚙ Settings v           90% 🔋
  ─────────────────────────────
  [ ⌇ 500 Hz ⌇ |   4000 Hz    ]    <- borde punteado; lado en edición resaltado
  ─────────────────────────────
@@ -41,21 +48,38 @@ ellas al instante; muestra la **batería real** y detecta la **carga**.
 - La **píldora** muestra el par elegido y aplica esa frecuencia al tocar un lado.
   El menor va siempre a la izquierda (verde), el mayor a la derecha (azul).
 - **Elegir el par** (dos pasos, dentro del modo edición):
-  1. Tocá el **engranaje** → se abre el panel *Polling Rate* (por defecto queda
-     seleccionado el lado izquierdo).
-  2. Tocá un lado de la píldora para elegir cuál editás, y luego un valor del panel.
+  1. Tocá **Settings** → se abre el panel (por defecto queda seleccionado el lado
+     izquierdo).
+  2. Tocá un lado de la píldora para elegir cuál editás, y luego un valor de *Polling Rate*.
      - El valor que ocupa el **otro lado** aparece deshabilitado (no se repite).
      - Si el valor rompe el orden, los lados se **intercambian** solos para mantener
        menor=izquierda / mayor=derecha.
      - Si editás el lado **activo**, la nueva frecuencia se **aplica al mouse** en el acto;
        si editás el inactivo, solo se guarda.
-  3. Salí con el engranaje, **Esc** o click afuera → se guarda en `scyroxtray.json`.
+  3. Salí con el botón Settings, **Esc** o click afuera → se guarda en `scyroxtray.json`.
 - **Límite en cableado:** con el cable conectado, `2000/4000/8000` quedan **grises y no
   clickeables** (el mouse solo acepta hasta 1000 Hz por cable).
 - El botón **⏻** activa/desactiva *Iniciar con Windows* (clave `Run` en `HKCU`);
   se pone verde con un badge cuando está activo.
 - Tema **claro/oscuro** automático según Windows.
 - Se cierra solo al hacer click fuera. Esquinas redondeadas + sombra.
+
+### DPI, LOD y Sleep
+
+- El mouse es la **única fuente** de estos valores: se leen cada vez que se abre el panel
+  y no se guardan en `scyroxtray.json`. Si los cambiás desde scyrox.net o con el botón de
+  DPI, se ven al volver a abrirlo.
+- El valor actual aparece en **verde**. Un valor fuera de la lista no marca ninguna opción,
+  pero podés tocar una para cambiarlo.
+- Una opción se marca **solo después** de releerla del mouse. Si ya está aplicada, no se escribe.
+- **DPI:** si otra etapa en uso ya tiene el valor elegido, se activa esa etapa (la primera
+  que coincida). Si no la hay, se sobrescribe el DPI de la etapa activa.
+- **Sleep** se guarda en dos direcciones. Si falla una de las dos escrituras, se intenta
+  restaurar el valor anterior y se avisa.
+- Si la lectura falla (por ejemplo, con el mouse dormido), las tres filas quedan sin marcar
+  y no responden. Mové el mouse y volvé a abrir el panel. *Polling Rate* funciona igual.
+- En el **V8** se pueden cambiar en inalámbrico y con cable. En el **V6**, o con un modelo
+  sin detectar o desconocido, se muestran deshabilitadas (ver *Compatibilidad V8 / V6*).
 
 ### Estado persistido vs. real
 
@@ -114,6 +138,32 @@ La lectura inversa (`0x08 ReadFlashData`) decodifica
 > podrías elegir 8000 y no aplicarse — queda como spec futura. A **8000 Hz** la
 > autonomía de batería baja bastante respecto a 4000.
 
+## Direcciones de DPI, LOD y Sleep
+
+Se leen con `0x08` y se escriben con `0x07`, con el payload
+`[cmd, 0, dirAlta, dirBaja, longitud, datos (máx. 10), checksum]`. A diferencia de las de
+Polling Rate, estas tramas las arma una única función a partir de constantes
+(`SettingsProtocol.cs`, compartido con `HidSend`) y se comparan al arrancar con tramas de
+referencia.
+
+| Ajuste | Dirección | Datos |
+|---|---|---|
+| Cantidad de etapas de DPI | 2 | `[n, 0x55 - n]` |
+| Etapa activa (desde 0) | 4 | `[n, 0x55 - n]` |
+| LOD | 10 | `[v, 0x55 - v]`: 0.7 mm = 3, 1 mm = 1, 2 mm = 2 |
+| DPI de la etapa *n* | 12 + 4·*n* | 4 bytes que suman `0x55` (tabla de abajo) |
+| Sleep | 173 y 183 | `[v, 0x55 - v]`: 1 min = 6, 5 = 30, 10 = 60, 30 = 180 |
+
+| DPI | Datos |
+|------|-------------|
+| 400  | `07 07 00 47` |
+| 800  | `0F 0F 00 37` |
+| 1600 | `1F 1F 00 17` |
+| 3200 | `3F 3F 00 D7` |
+
+Si una respuesta no pasa la validación (checksum, dirección, longitud, complementos, 1 a 8
+etapas y etapa activa en uso), la lectura entera se descarta y la app **no escribe**.
+
 ## Protocolo (resumen)
 
 OUTPUT report, reportId `0x08`, 16 bytes de payload (buffer de 17 en Windows:
@@ -154,8 +204,11 @@ trae el modelo. Payload hardcodeado y validado por el mismo *assert* de checksum
   ni la lectura de batería. El modelo detectado vale solo para la sesión (no se persiste).
 
 > **Limitación:** el `mid` podría venir del **dongle** y no del mouse. Usar un V6 con
-> el dongle de un V8 (o viceversa) podría mostrar el modelo del dongle. Es un efecto
-> solo **visual** (nombre en tooltip/notificación); no afecta Hz ni batería.
+> el dongle de un V8 (o viceversa) podría mostrar el modelo del dongle.
+>
+> **No combines mouse y dongle de modelos distintos.** Un V6 con el dongle de un V8 podría
+> detectarse como V8, y la app habilitaría la escritura de DPI, LOD y Sleep, que en el V6
+> no está validada.
 
 ## Build
 
@@ -201,7 +254,26 @@ el Explorador (`Stop-Process -Name explorer -Force`) o con un reinicio.
   dotnet run --project tools\HidSend\HidSend.csproj -c Release -- diag    # 0x03 online, 0x04 batería, 0x08 flash
   dotnet run --project tools\HidSend\HidSend.csproj -c Release -- status  # dump crudo del 0x03
   dotnet run --project tools\HidSend\HidSend.csproj -c Release -- model   # 0x01: trama cruda, cid/mid/type y modelo
+  dotnet run --project tools\HidSend\HidSend.csproj -c Release -- settings     # lee DPI, LOD y Sleep, sin escribir
+  dotnet run --project tools\HidSend\HidSend.csproj -c Release -- dpi 800      # 400, 800, 1600 o 3200
+  dotnet run --project tools\HidSend\HidSend.csproj -c Release -- dpi 800 --overwrite  # siempre sobrescribe la etapa activa
+  dotnet run --project tools\HidSend\HidSend.csproj -c Release -- lod 0.7      # 0.7, 1 o 2 (mm)
+  dotnet run --project tools\HidSend\HidSend.csproj -c Release -- sleep 5      # 1, 5, 10 o 30 (min)
+  dotnet run --project tools\HidSend\HidSend.csproj -c Release -- settings-all # prueba todas las opciones y restaura
+  dotnet run --project tools\HidSend\HidSend.csproj -c Release -- restore      # vuelve al respaldo
   ```
+  - **Antes de usarlo**, cerrá ScyroxTray y scyrox.net: si dos programas le hablan al mouse
+    a la vez, se mezclan las respuestas.
+  - `settings` muestra la trama cruda de cada lectura y, si se rechaza, la regla que falló.
+    Sale con código ≠ 0 si algo no es válido.
+  - `dpi`, `lod`, `sleep` y `settings-all` necesitan el mouse despierto, un V8 o V6 y una
+    lectura completa y válida. Si falta algo, no escriben. Después de escribir, releen.
+  - **Respaldo:** antes de la primera escritura guardan los valores originales en
+    `%LOCALAPPDATA%\ScyroxHidSend\backup-<cid><mid>.json`, uno por modelo. No se pisa nunca:
+    para generar otro hay que borrarlo a mano. `restore` muestra su fecha y sus valores, y
+    escribe solo lo que cambió. **Guarda solo DPI, LOD y Sleep**, no el resto de la configuración.
+  - Un modo desconocido muestra un error y no envía nada. **Sin argumentos** envía 4000 Hz y,
+    tras una pausa, 500 Hz.
   - `model` envía el `0x01`, imprime la trama cruda, `cid`/`mid`/`type` y el nombre
     del modelo. **No escribe nada** en la configuración del mouse. Checksum inválido
     o sin respuesta → imprime el motivo y sale con código ≠ 0. Al arrancar corre un
@@ -215,13 +287,24 @@ el Explorador (`Stop-Process -Name explorer -Force`) o con un reinicio.
     "> 1000 Hz solo en wireless" sin enviar nada.
   - Conviene correr `HidSend all` en wireless después de **actualizar el firmware**
     del mouse/dongle: si alguna frecuencia da `FAIL`, el protocolo cambió y hay que
-    re-capturar los bytes antes de usar la app.
+    re-capturar los bytes antes de usar la app. Corré también `HidSend settings`.
 
 ## Compatibilidad V8 / V6
 
 La app **detecta y nombra** el V6 (par `(0x3E, 0x02)` → "Scyrox V6") además del V8:
 el tooltip y las notificaciones muestran el modelo real. La **identificación** por
 `0x01` funciona para ambos.
+
+**DPI, LOD y Sleep:**
+
+| Modelo | Lectura | Escritura desde la app |
+|---|---|---|
+| V8 | Sí | Sí, en inalámbrico y con cable (validado con `HidSend settings-all`) |
+| V6 | Sí, según capturas; sin probar en un V6 real | No: opciones deshabilitadas |
+| Desconocido o sin detectar | Se intenta | No: opciones deshabilitadas |
+
+Para habilitar el V6 hay que validarlo antes con `HidSend settings` y `settings-all`, y
+después agregar su par a `SettingsWritable` en `ScyroxDevice.cs`.
 
 El resto de la app sigue **hardcodeado** para el V8: PIDs `0xF5F7`/`0xF5F6` y los bytes
 de polling del firmware 2.22 (7 frecuencias, hasta 8000 Hz en wireless). Es probable

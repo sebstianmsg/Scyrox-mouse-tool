@@ -5,17 +5,19 @@ namespace ScyroxTray;
 
 /// <summary>
 /// Panel flotante del tray, dibujado a medida segun el diseño de referencia
-/// (Assets/Visual ref/tray-svgs-v2, replicado en GDI+):
-///   fila superior: engranaje + flecha (izq) y bateria (der);
+/// (Assets/Visual ref/tray-svgs-v2 y menu-settings-svg, replicados en GDI+):
+///   fila superior: boton "Settings" (izq) y bateria (der);
 ///   pildora con el par elegido (menor=verde izq, mayor=azul der);
 ///   fila inferior: boton "Iniciar con Windows" (izq) y "Salir" (der).
-/// El engranaje abre el panel "Polling Rate" (modo edicion) hacia arriba.
+/// El boton Settings abre el panel "Settings" (modo edicion) hacia arriba.
 /// Se cierra al perder el foco. Sin timers en reposo.
 /// </summary>
 public sealed class MenuForm : Form
 {
     public Func<int, bool>? ApplyHz;         // aplicar al mouse; devuelve true si se confirmo
     public event Action? PairChanged;        // persistir Low/High/Active (edicion)
+    public event Action? SettingsRequested;             // el panel se abrio y ya esta dibujado: leer el mouse
+    public event Action<SettingRow, int>? OptionSelected; // aplicar una opcion de DPI, LOD o Sleep
     public event Action? StartupToggled;
     public event Action? ExitRequested;
 
@@ -30,12 +32,20 @@ public sealed class MenuForm : Form
     public int? BatteryPercent;
     public bool Charging;
 
+    // Filas DPI, LOD y Sleep, segun la ultima lectura del mouse.
+    public bool SettingsLoaded { get; private set; } // false: sin lectura valida (sin marcar ni aspecto deshabilitado)
+    public int? Dpi, LodTenths, SleepMin;            // null: ninguna opcion marcada
+    public bool DpiEnabled, LodEnabled, SleepEnabled; // false: no clickeable
+    private int _loadedAt; // momento de la ultima lectura, para ignorar clicks anteriores
+
     private Theme _t = Theme.Current();
     private float _s = 1f; // factor DPI
 
-    private enum Hit { None, Gear, PillLow, PillHigh, Startup, Exit }
+    private enum Hit { None, Settings, PillLow, PillHigh, Startup, Exit }
     private Hit _hover = Hit.None;
     private int _hoverHz;  // boton del panel bajo el cursor (0 = ninguno)
+
+    private (SettingRow row, int value)? _hoverOption; // opcion de DPI/LOD/Sleep bajo el cursor
 
     private enum Side { Low, High }
     private Side _editingSide = Side.Low;
@@ -45,11 +55,18 @@ public sealed class MenuForm : Form
     // Layout base en px @96dpi (tarjeta cerrada).
     private const int CardW = 248;
     private const int CardH = 163;
-    private const int PanelH = 127;
+    private const int PanelH = 250;
     private const int Gap = 8;
     private const int PanelArea = PanelH + Gap; // lo que crece el form hacia arriba
 
     private static readonly int[] PanelHz = { 125, 250, 500, 1000, 2000, 4000, 8000 };
+
+    private static readonly (SettingRow row, int y, (int value, string label)[] options)[] OptionRows =
+    {
+        (SettingRow.Dpi, 121, new[] { (400, "400"), (800, "800"), (1600, "1600"), (3200, "3200") }),
+        (SettingRow.Lod, 165, new[] { (7, "0.7 mm"), (10, "1 mm"), (20, "2 mm") }), // decimas de mm
+        (SettingRow.Sleep, 209, new[] { (1, "1 min"), (5, "5 min"), (10, "10 min"), (30, "30 min") }),
+    };
 
     public MenuForm()
     {
@@ -147,7 +164,10 @@ public sealed class MenuForm : Form
     {
         _editMode = true;
         _editingSide = Side.Low; // por defecto queda seleccionado el lado izquierdo
+        SetSettings(null);
         SetPanelLayout(true);
+        Update(); // dibujar el panel antes de la lectura, que bloquea la interfaz
+        SettingsRequested?.Invoke();
     }
 
     private void ExitEdit()
@@ -173,21 +193,18 @@ public sealed class MenuForm : Form
     }
 
     // ---- hit testing (coords del card, relativas a su origen) ----
-    private RectangleF GearRect() => new(Sc(11), Sc(11), Sc(50), Sc(36));
+    private RectangleF SettingsRect() => new(Sc(11), Sc(11), Sc(96), Sc(36));
     private RectangleF PillRect() => new(Sc(13), Sc(64), Sc(222), Sc(36));
     private RectangleF PillLowRect() { var p = PillRect(); return new(p.X, p.Y, p.Width / 2, p.Height); }
     private RectangleF PillHighRect() { var p = PillRect(); return new(p.X + p.Width / 2, p.Y, p.Width / 2, p.Height); }
     private RectangleF StartupRect() => new(Sc(11), Sc(117), Sc(36), Sc(36));
     private RectangleF ExitRect() => new(Sc(164), Sc(117), Sc(72), Sc(36));
 
-    /// <summary>Rect de cada boton del panel (coords absolutas del form; panel en el tope).</summary>
-    private RectangleF PanelBtnRect(int index)
-    {
-        int col = index % 4, row = index / 4;
-        float[] xs = { 13, 70, 127, 184 };
-        float y = row == 0 ? 41 : 81;
-        return new RectangleF(Sc(xs[col]), Sc(y), Sc(51), Sc(34));
-    }
+    /// <summary>Rect de un boton del panel (coords absolutas del form; panel en el tope).</summary>
+    private RectangleF ChipRect(int col, int y) => new(Sc(59 + 45 * col), Sc(y), Sc(41), Sc(28));
+
+    /// <summary>Polling Rate ocupa dos lineas de hasta 4 botones.</summary>
+    private RectangleF HzChipRect(int index) => ChipRect(index % 4, index < 4 ? 41 : 77);
 
     private bool WiredDisabled(int hz) => Wired && hz > ScyroxDevice.WiredMaxHz;
 
@@ -195,14 +212,41 @@ public sealed class MenuForm : Form
     {
         if (!_editMode) return 0;
         for (int i = 0; i < PanelHz.Length; i++)
-            if (PanelBtnRect(i).Contains(p) && !WiredDisabled(PanelHz[i])) return PanelHz[i];
+            if (HzChipRect(i).Contains(p) && !WiredDisabled(PanelHz[i])) return PanelHz[i];
         return 0;
+    }
+
+    private int? RowValue(SettingRow row) => row switch
+    {
+        SettingRow.Dpi => Dpi,
+        SettingRow.Lod => LodTenths,
+        _ => SleepMin,
+    };
+
+    private bool RowEnabled(SettingRow row) => SettingsLoaded && row switch
+    {
+        SettingRow.Dpi => DpiEnabled,
+        SettingRow.Lod => LodEnabled,
+        _ => SleepEnabled,
+    };
+
+    /// <summary>Opcion clickeable de DPI, LOD o Sleep bajo el punto.</summary>
+    private (SettingRow row, int value)? OptionAt(Point p)
+    {
+        if (!_editMode) return null;
+        foreach (var (row, y, options) in OptionRows)
+        {
+            if (!RowEnabled(row)) continue;
+            for (int i = 0; i < options.Length; i++)
+                if (ChipRect(i, y).Contains(p)) return (row, options[i].value);
+        }
+        return null;
     }
 
     private Hit HitTest(Point pAbs)
     {
         var p = new Point(pAbs.X, pAbs.Y - _cardY); // a coords del card
-        if (GearRect().Contains(p)) return Hit.Gear;
+        if (SettingsRect().Contains(p)) return Hit.Settings;
         if (PillLowRect().Contains(p)) return Hit.PillLow;
         if (PillHighRect().Contains(p)) return Hit.PillHigh;
         if (StartupRect().Contains(p)) return Hit.Startup;
@@ -214,16 +258,25 @@ public sealed class MenuForm : Form
     {
         base.OnMouseMove(e);
         int hz = PanelHzAt(e.Location);
-        var h = hz != 0 ? Hit.None : HitTest(e.Location);
-        bool hand = hz != 0 || h != Hit.None;
+        var opt = OptionAt(e.Location);
+        var h = hz != 0 || opt != null ? Hit.None : HitTest(e.Location);
+        bool hand = hz != 0 || opt != null || h != Hit.None;
         Cursor = hand ? Cursors.Hand : Cursors.Default;
-        if (h != _hover || hz != _hoverHz) { _hover = h; _hoverHz = hz; Invalidate(); }
+        if (h != _hover || hz != _hoverHz || opt != _hoverOption)
+        {
+            _hover = h; _hoverHz = hz; _hoverOption = opt;
+            Invalidate();
+        }
     }
 
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        if (_hover != Hit.None || _hoverHz != 0) { _hover = Hit.None; _hoverHz = 0; Invalidate(); }
+        if (_hover != Hit.None || _hoverHz != 0 || _hoverOption != null)
+        {
+            _hover = Hit.None; _hoverHz = 0; _hoverOption = null;
+            Invalidate();
+        }
     }
 
     protected override void OnMouseClick(MouseEventArgs e)
@@ -234,11 +287,17 @@ public sealed class MenuForm : Form
         {
             int hz = PanelHzAt(e.Location);
             if (hz != 0) { AssignValue(hz); return; }
+            if (OptionAt(e.Location) is { } opt)
+            {
+                // Un click hecho mientras se leia el mouse llega despues de la lectura: no cuenta.
+                if (GetMessageTime() - _loadedAt >= 0) OptionSelected?.Invoke(opt.row, opt.value);
+                return;
+            }
         }
 
         switch (HitTest(e.Location))
         {
-            case Hit.Gear:
+            case Hit.Settings:
                 ToggleEdit();
                 break;
             case Hit.PillLow:
@@ -316,6 +375,17 @@ public sealed class MenuForm : Form
         Invalidate();
     }
 
+    /// <summary>Muestra los valores leidos del mouse, o ninguno (null) si no hay lectura valida.</summary>
+    public void SetSettings(MouseSettings? settings)
+    {
+        SettingsLoaded = settings != null;
+        Dpi = settings?.Dpi;
+        LodTenths = settings?.LodTenths;
+        SleepMin = settings?.SleepMin;
+        _loadedAt = Environment.TickCount;
+        Invalidate();
+    }
+
     // ---- painting ----
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -334,7 +404,7 @@ public sealed class MenuForm : Form
         using (var bpath = Rounded(new Rectangle(0, 0, Sc(CardW) - 1, Sc(CardH) - 1), Sc(8)))
             g.DrawPath(borderPen, bpath);
 
-        DrawGearButton(g);
+        DrawSettingsButton(g);
         DrawBattery(g);
         DrawDivider(g, Sc(55));
         DrawPill(g);
@@ -354,18 +424,40 @@ public sealed class MenuForm : Form
         using (var bpath = Rounded(new Rectangle(0, 0, Sc(CardW) - 1, Sc(PanelH) - 1), Sc(8)))
             g.DrawPath(borderPen, bpath);
 
+        // Textos: DrawString suma ~1/6 em de margen, por eso x=13 para un origen en ~14.6.
         using (var titleFont = new Font("Segoe UI", 10.5f * _s, FontStyle.Bold, GraphicsUnit.Pixel))
-        using (var tb = new SolidBrush(_t.Text))
-        using (var sf = new StringFormat { LineAlignment = StringAlignment.Center })
-            g.DrawString("Polling Rate", titleFont, tb, new RectangleF(Sc(13), Sc(10), Sc(200), Sc(24)), sf);
+            DrawPanelText(g, "Settings", titleFont, 22);
 
         using var font = new Font("Segoe UI", 9f * _s, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var cf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        DrawPanelText(g, "Polling", font, 49);
+        DrawPanelText(g, "Rate", font, 61);
+        DrawPanelText(g, "DPI", font, 135);
+        DrawPanelText(g, "LOD", font, 179);
+        DrawPanelText(g, "Sleep", font, 223);
+
+        DrawDivider(g, Sc(113));
+        DrawDivider(g, Sc(157));
+        DrawDivider(g, Sc(201));
+
+        // NoWrap + NoClip: "1000 Hz" entra justo en el boton y no debe partirse en dos lineas.
+        using var cf = new StringFormat(StringFormatFlags.NoWrap | StringFormatFlags.NoClip)
+            { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
         for (int i = 0; i < PanelHz.Length; i++)
-            DrawPanelButton(g, PanelHz[i], PanelBtnRect(i), font, cf);
+            DrawHzChip(g, PanelHz[i], HzChipRect(i), font, cf);
+        foreach (var (row, y, options) in OptionRows)
+            for (int i = 0; i < options.Length; i++)
+                DrawOptionChip(g, row, options[i].value, options[i].label, ChipRect(i, y), font, cf);
     }
 
-    private void DrawPanelButton(Graphics g, int hz, RectangleF r, Font font, StringFormat cf)
+    /// <summary>Texto del panel alineado a la izquierda y centrado verticalmente en centerY.</summary>
+    private void DrawPanelText(Graphics g, string text, Font font, int centerY)
+    {
+        using var b = new SolidBrush(_t.Text);
+        using var sf = new StringFormat(StringFormatFlags.NoWrap) { LineAlignment = StringAlignment.Center };
+        g.DrawString(text, font, b, new RectangleF(Sc(13), Sc(centerY - 10), Sc(100), Sc(20)), sf);
+    }
+
+    private void DrawHzChip(Graphics g, int hz, RectangleF r, Font font, StringFormat cf)
     {
         bool isLow = hz == Low, isHigh = hz == High;
         bool editingCurrent = (_editingSide == Side.Low && isLow) || (_editingSide == Side.High && isHigh);
@@ -377,33 +469,59 @@ public sealed class MenuForm : Form
 
         if (wiredOff) // cableado: > 1000 Hz no disponible, gris y no clickeable
         {
-            bg = Color.FromArgb(60, _t.Muted);
-            txt = Color.FromArgb(120, _t.Muted);
+            (bg, txt) = UnavailableColors();
             editingCurrent = false;
         }
         else if (otherSide) // deshabilitado (no se puede repetir): atenuado
         {
-            bg = Color.FromArgb(110, bg);
-            txt = Color.FromArgb(150, txt);
+            (bg, txt) = Dimmed(bg, txt);
         }
         else if (!isLow && !isHigh && _hoverHz == hz)
         {
             bg = _t.Hover;
         }
 
+        DrawChip(g, $"{hz} Hz", r, bg, txt, editingCurrent, font, cf);
+    }
+
+    /// <summary>Opcion de DPI, LOD o Sleep: a lo sumo una elegida por fila, en verde.</summary>
+    private void DrawOptionChip(Graphics g, SettingRow row, int value, string label, RectangleF r, Font font, StringFormat cf)
+    {
+        bool selected = SettingsLoaded && RowValue(row) == value;
+        Color bg = selected ? _t.ThumbGreen : _t.PillBg;
+        Color txt = selected ? Color.White : _t.Muted;
+
+        if (SettingsLoaded && !RowEnabled(row)) // solo lectura: valor actual atenuado, resto gris
+            (bg, txt) = selected ? Dimmed(bg, txt) : UnavailableColors();
+        else if (!selected && _hoverOption == (row, value))
+            bg = _t.Hover;
+
+        DrawChip(g, label, r, bg, txt, false, font, cf);
+    }
+
+    /// <summary>Colores de un valor elegido que no se puede tocar.</summary>
+    private static (Color bg, Color txt) Dimmed(Color bg, Color txt) =>
+        (Color.FromArgb(110, bg), Color.FromArgb(150, txt));
+
+    /// <summary>Colores de una opcion no disponible.</summary>
+    private (Color bg, Color txt) UnavailableColors() =>
+        (Color.FromArgb(60, _t.Muted), Color.FromArgb(120, _t.Muted));
+
+    private void DrawChip(Graphics g, string label, RectangleF r, Color bg, Color txt, bool ring, Font font, StringFormat cf)
+    {
         using (var b = new SolidBrush(bg))
         using (var p = Rounded(r, r.Height / 2f))
             g.FillPath(b, p);
 
-        if (editingCurrent) // marcar el valor actual del lado en edicion
+        if (ring) // marca el valor actual del lado en edicion
         {
-            using var ring = new Pen(Color.FromArgb(220, Color.White), 2f);
-            using var rp = Rounded(new RectangleF(r.X + 1.5f, r.Y + 1.5f, r.Width - 3, r.Height - 3), (r.Height - 3) / 2f);
-            g.DrawPath(ring, rp);
+            using var pen = new Pen(Color.FromArgb(220, Color.White), _s);
+            using var rp = Rounded(new RectangleF(r.X + _s, r.Y + _s, r.Width - 2 * _s, r.Height - 2 * _s), r.Height / 2f - _s);
+            g.DrawPath(pen, rp);
         }
 
         using var tbr = new SolidBrush(txt);
-        g.DrawString($"{hz} Hz", font, tbr, r, cf);
+        g.DrawString(label, font, tbr, r, cf);
     }
 
     private void DrawDivider(Graphics g, int y)
@@ -412,10 +530,10 @@ public sealed class MenuForm : Form
         g.DrawLine(p, Sc(13), y, Sc(CardW) - Sc(13), y);
     }
 
-    private void DrawGearButton(Graphics g)
+    private void DrawSettingsButton(Graphics g)
     {
-        var r = GearRect();
-        if (_hover == Hit.Gear || _editMode) // en edicion el engranaje queda con fondo
+        var r = SettingsRect();
+        if (_hover == Hit.Settings || _editMode) // abierto queda con fondo
         {
             using var hb = new SolidBrush(_t.Hover);
             using var hp = Rounded(r, Sc(8));
@@ -426,16 +544,22 @@ public sealed class MenuForm : Form
         g.TranslateTransform(r.X, r.Y);
         g.ScaleTransform(_s, _s);
 
-        // engranaje: translate(8,9) scale(0.75) sobre viewBox 24.
+        // engranaje: translate(6,9) scale(0.75) sobre viewBox 24.
         var sg = g.Save();
-        g.TranslateTransform(8f, 9f);
+        g.TranslateTransform(6f, 9f);
         g.ScaleTransform(0.75f, 0.75f);
-        DrawGear(g, 12f, 12f, 9.5f, _t.Text, 2f);
+        DrawGear(g, _t.Text, 2f);
         g.Restore(sg);
 
-        // flecha ^ : translate(30,12) scale(0.5) sobre path "M6 15l6-6 6 6". Gira 180 en edicion.
+        // texto: origen en x=30.7; DrawString suma ~1/6 em de margen a la izquierda.
+        using (var font = new Font("Segoe UI", 10f, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var tb = new SolidBrush(_t.Text))
+        using (var sf = new StringFormat(StringFormatFlags.NoWrap) { LineAlignment = StringAlignment.Center })
+            g.DrawString("Settings", font, tb, new RectangleF(29f, 0f, 48f, 36f), sf);
+
+        // flecha ^ : translate(77,12) scale(0.5) sobre path "M6 15l6-6 6 6". Gira 180 en edicion.
         var sa = g.Save();
-        g.TranslateTransform(30f, 12f);
+        g.TranslateTransform(77f, 12f);
         g.ScaleTransform(0.5f, 0.5f);
         if (_editMode)
         {
@@ -450,32 +574,51 @@ public sealed class MenuForm : Form
         g.Restore(st);
     }
 
-    /// <summary>Dibuja un engranaje (cog) centrado en (cx,cy) con radio exterior r, 8 dientes.</summary>
-    private static void DrawGear(Graphics g, float cx, float cy, float r, Color color, float stroke)
+    // Contorno del engranaje de los SVG de referencia (viewBox 24), con los arcos
+    // convertidos a curvas Bezier: punto inicial y 3 puntos (x, y) por tramo.
+    private static readonly float[] GearOutline =
     {
-        const int teeth = 8;
-        float rInner = r * 0.72f;   // valle entre dientes
-        float half = (float)(Math.PI / teeth) * 0.42f; // medio ancho angular del diente
+        12.22f, 2f, 12.07f, 2f, 11.93f, 2f, 11.78f, 2f, 10.68f, 2f, 9.78f, 2.9f,
+        9.78f, 4f, 9.78f, 4.06f, 9.78f, 4.12f, 9.78f, 4.18f, 9.78f, 4.89f, 9.4f, 5.55f,
+        8.78f, 5.91f, 8.64f, 5.99f, 8.49f, 6.08f, 8.35f, 6.16f, 7.73f, 6.52f, 6.97f, 6.52f,
+        6.35f, 6.16f, 6.3f, 6.13f, 6.25f, 6.11f, 6.2f, 6.08f, 5.24f, 5.53f, 4.02f, 5.86f,
+        3.47f, 6.81f, 3.4f, 6.94f, 3.32f, 7.06f, 3.25f, 7.19f, 2.7f, 8.15f, 3.03f, 9.37f,
+        3.98f, 9.92f, 4.03f, 9.95f, 4.08f, 9.99f, 4.13f, 10.02f, 4.75f, 10.38f, 5.13f, 11.03f,
+        5.13f, 11.74f, 5.13f, 11.91f, 5.13f, 12.08f, 5.13f, 12.25f, 5.13f, 12.97f, 4.75f, 13.63f,
+        4.13f, 13.99f, 4.08f, 14.02f, 4.03f, 14.05f, 3.98f, 14.08f, 3.03f, 14.63f, 2.7f, 15.85f,
+        3.25f, 16.81f, 3.32f, 16.94f, 3.4f, 17.06f, 3.47f, 17.19f, 4.02f, 18.14f, 5.24f, 18.47f,
+        6.2f, 17.92f, 6.25f, 17.89f, 6.3f, 17.87f, 6.35f, 17.84f, 6.97f, 17.48f, 7.73f, 17.48f,
+        8.35f, 17.84f, 8.49f, 17.92f, 8.64f, 18.01f, 8.78f, 18.09f, 9.4f, 18.45f, 9.78f, 19.11f,
+        9.78f, 19.82f, 9.78f, 19.88f, 9.78f, 19.94f, 9.78f, 20f, 9.78f, 21.1f, 10.68f, 22f,
+        11.78f, 22f, 11.93f, 22f, 12.07f, 22f, 12.22f, 22f, 13.32f, 22f, 14.22f, 21.1f,
+        14.22f, 20f, 14.22f, 19.94f, 14.22f, 19.88f, 14.22f, 19.82f, 14.22f, 19.11f, 14.6f, 18.45f,
+        15.22f, 18.09f, 15.36f, 18.01f, 15.51f, 17.92f, 15.65f, 17.84f, 16.27f, 17.48f, 17.03f, 17.48f,
+        17.65f, 17.84f, 17.7f, 17.87f, 17.75f, 17.89f, 17.8f, 17.92f, 18.76f, 18.47f, 19.98f, 18.14f,
+        20.53f, 17.19f, 20.6f, 17.06f, 20.68f, 16.93f, 20.75f, 16.8f, 21.3f, 15.84f, 20.97f, 14.62f,
+        20.02f, 14.07f, 19.97f, 14.04f, 19.92f, 14.02f, 19.87f, 13.99f, 19.25f, 13.63f, 18.87f, 12.97f,
+        18.87f, 12.25f, 18.87f, 12.08f, 18.87f, 11.92f, 18.87f, 11.75f, 18.87f, 11.03f, 19.25f, 10.37f,
+        19.87f, 10.01f, 19.92f, 9.98f, 19.97f, 9.95f, 20.02f, 9.92f, 20.97f, 9.37f, 21.3f, 8.15f,
+        20.75f, 7.19f, 20.68f, 7.06f, 20.6f, 6.94f, 20.53f, 6.81f, 19.98f, 5.86f, 18.76f, 5.53f,
+        17.8f, 6.08f, 17.75f, 6.11f, 17.7f, 6.13f, 17.65f, 6.16f, 17.03f, 6.52f, 16.27f, 6.52f,
+        15.65f, 6.16f, 15.51f, 6.08f, 15.36f, 5.99f, 15.22f, 5.91f, 14.6f, 5.55f, 14.22f, 4.89f,
+        14.22f, 4.18f, 14.22f, 4.12f, 14.22f, 4.06f, 14.22f, 4f, 14.22f, 2.9f, 13.32f, 2f,
+        12.22f, 2f,
+    };
+
+    /// <summary>Dibuja el engranaje de referencia sobre un viewBox de 24x24.</summary>
+    private static void DrawGear(Graphics g, Color color, float stroke)
+    {
+        var pts = new PointF[GearOutline.Length / 2];
+        for (int i = 0; i < pts.Length; i++)
+            pts[i] = new PointF(GearOutline[2 * i], GearOutline[2 * i + 1]);
+
         using var path = new GraphicsPath();
-        var pts = new List<PointF>();
-        for (int i = 0; i < teeth; i++)
-        {
-            double a = i * 2 * Math.PI / teeth - Math.PI / 2;
-            pts.Add(P(a - half, rInner));
-            pts.Add(P(a - half * 0.6, r));
-            pts.Add(P(a + half * 0.6, r));
-            pts.Add(P(a + half, rInner));
-        }
-        path.AddPolygon(pts.ToArray());
-        using (var pen = new Pen(color, stroke) { LineJoin = LineJoin.Round })
-            g.DrawPath(pen, path);
+        path.AddBeziers(pts);
+        path.CloseFigure();
 
-        float hr = r * 0.32f;
-        using (var pen = new Pen(color, stroke))
-            g.DrawEllipse(pen, cx - hr, cy - hr, hr * 2, hr * 2);
-
-        PointF P(double ang, float rad) =>
-            new((float)(cx + rad * Math.Cos(ang)), (float)(cy + rad * Math.Sin(ang)));
+        using var pen = new Pen(color, stroke) { LineJoin = LineJoin.Round };
+        g.DrawPath(pen, path);
+        g.DrawEllipse(pen, 9f, 9f, 6f, 6f);
     }
 
     private void DrawBattery(Graphics g)
@@ -661,4 +804,7 @@ public sealed class MenuForm : Form
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern int GetMessageTime();
 }

@@ -10,6 +10,7 @@
 
   <ItemGroup>
     <PackageReference Include="HidSharp" Version="2.1.0" />
+    <Compile Include="..\..\app\ScyroxTray\SettingsProtocol.cs" Link="SettingsProtocol.cs" />
   </ItemGroup>
 
 </Project>
