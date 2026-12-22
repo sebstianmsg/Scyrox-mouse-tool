@@ -298,7 +298,7 @@ public class TrayApp : ApplicationContext
         if (newLink == ScyroxDevice.Link.Wired)
         {
             // Al cablear: si Low <= 1000 se aplica Low (Active=Low); si Low > 1000 se aplica
-            // 1000 (limite cable), Active NO cambia y la UI muestra "1000 Hz (cable)".
+            // 1000 (limite cable), Active NO cambia y el menu muestra "1000 Hz (wired)".
             bool capped = _settings.Low > ScyroxDevice.WiredMaxHz;
             int target = capped ? ScyroxDevice.WiredMaxHz : _settings.Low;
 

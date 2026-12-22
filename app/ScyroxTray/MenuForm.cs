@@ -8,7 +8,7 @@ namespace ScyroxTray;
 /// (Assets/Visual ref/tray-svgs-v2 y menu-settings-svg, replicados en GDI+):
 ///   fila superior: boton "Settings" (izq) y bateria (der);
 ///   pildora con el par elegido (menor=verde izq, mayor=azul der);
-///   fila inferior: boton "Iniciar con Windows" (izq) y "Salir" (der).
+///   fila inferior: boton "Iniciar con Windows" (izq) y "Exit" (der).
 /// El boton Settings abre el panel "Settings" (modo edicion) hacia arriba.
 /// Se cierra al perder el foco. Sin timers en reposo.
 /// </summary>
@@ -26,7 +26,7 @@ public sealed class MenuForm : Form
     public int High = 4000;    // par: lado derecho (mayor)
     public int Active = 500;   // lado aplicado (preferencia, == Low o == High)
     public int AppliedHz = 500; // lo que el mouse tiene realmente (runtime)
-    public bool WiredCapped;   // true: cableado limitado a 1000 Hz -> etiqueta "(cable)"
+    public bool WiredCapped;   // true: cableado limitado a 1000 Hz -> etiqueta "(wired)"
     public bool Wired;         // enlace cableado: 2000/4000/8000 deshabilitados en el panel
     public bool StartupEnabled;
     public int? BatteryPercent;
@@ -40,6 +40,7 @@ public sealed class MenuForm : Form
 
     private Theme _t = Theme.Current();
     private float _s = 1f; // factor DPI
+    private GlassBackdrop? _backdrop; // null: fondo solido
 
     private enum Hit { None, Settings, PillLow, PillHigh, Startup, Exit }
     private Hit _hover = Hit.None;
@@ -114,13 +115,40 @@ public sealed class MenuForm : Form
         if (x < wa.Left) x = pos.X;
         if (y < wa.Top) y = pos.Y;
         x = Math.Min(Math.Max(x, wa.Left), wa.Right - Width);
-        y = Math.Min(Math.Max(y, wa.Top), wa.Bottom - Height);
+        y = ClampY(y, Height, wa);
         Location = new Point(x, y);
+
+        // Antes de Show(), para no capturar el propio menu. Incluye la zona del panel Settings.
+        int openH = Sc(CardH + PanelArea);
+        var openBounds = new Rectangle(x, ClampY(y - Sc(PanelArea), openH, wa), Width, openH);
+        _backdrop?.Dispose();
+        _backdrop = GlassBackdrop.Capture(Rectangle.Union(Bounds, openBounds), _t.CardBg);
 
         Show();
         Activate();
         SetForegroundWindow(Handle);
         Invalidate();
+    }
+
+    private static int ClampY(int y, int height, Rectangle workingArea) =>
+        Math.Min(Math.Max(y, workingArea.Top), workingArea.Bottom - height);
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (!Visible) ReleaseBackdrop();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) ReleaseBackdrop();
+        base.Dispose(disposing);
+    }
+
+    private void ReleaseBackdrop()
+    {
+        _backdrop?.Dispose();
+        _backdrop = null;
     }
 
     private void OnDeactivated()
@@ -186,9 +214,7 @@ public sealed class MenuForm : Form
         ApplyRoundedRegion();
 
         var wa = Screen.FromPoint(Location).WorkingArea;
-        int newY = cardScreenY - _cardY;
-        newY = Math.Min(Math.Max(newY, wa.Top), wa.Bottom - Height);
-        Location = new Point(Location.X, newY);
+        Location = new Point(Location.X, ClampY(cardScreenY - _cardY, Height, wa));
         Invalidate();
     }
 
@@ -393,16 +419,14 @@ public sealed class MenuForm : Form
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
         g.Clear(_t.CardBg);
+        _backdrop?.Draw(g, Location);
 
         if (_editMode) DrawPanel(g);
 
         var st = g.Save();
         g.TranslateTransform(0, _cardY);
 
-        // borde del card
-        using (var borderPen = new Pen(_t.Border, 1))
-        using (var bpath = Rounded(new Rectangle(0, 0, Sc(CardW) - 1, Sc(CardH) - 1), Sc(8)))
-            g.DrawPath(borderPen, bpath);
+        DrawCardBorder(g, CardH);
 
         DrawSettingsButton(g);
         DrawBattery(g);
@@ -415,22 +439,28 @@ public sealed class MenuForm : Form
         g.Restore(st);
     }
 
+    /// <summary>Borde de una tarjeta, con un reflejo tenue en el borde superior.</summary>
+    private void DrawCardBorder(Graphics g, int height)
+    {
+        using var pen = new Pen(_t.Border, 1);
+        using var path = Rounded(new Rectangle(0, 0, Sc(CardW) - 1, Sc(height) - 1), Sc(8));
+        g.DrawPath(pen, path);
+
+        using var shine = new Pen(Color.FromArgb(28, Color.White), 1);
+        g.DrawLine(shine, Sc(8), 1, Sc(CardW) - Sc(8), 1);
+    }
+
     private void DrawPanel(Graphics g)
     {
-        var fill = new Rectangle(0, 0, Sc(CardW), Sc(PanelH));
-        using (var bg = new SolidBrush(_t.CardBg))
-            g.FillRectangle(bg, fill);
-        using (var borderPen = new Pen(_t.Border, 1))
-        using (var bpath = Rounded(new Rectangle(0, 0, Sc(CardW) - 1, Sc(PanelH) - 1), Sc(8)))
-            g.DrawPath(borderPen, bpath);
+        DrawCardBorder(g, PanelH);
 
         // Textos: DrawString suma ~1/6 em de margen, por eso x=13 para un origen en ~14.6.
-        using (var titleFont = new Font("Segoe UI", 10.5f * _s, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var titleFont = AppFonts.SemiBold(10.5f * _s))
             DrawPanelText(g, "Settings", titleFont, 22);
 
-        using var font = new Font("Segoe UI", 9f * _s, FontStyle.Bold, GraphicsUnit.Pixel);
-        DrawPanelText(g, "Polling", font, 49);
-        DrawPanelText(g, "Rate", font, 61);
+        using var font = AppFonts.SemiBold(9f * _s);
+        DrawPanelText(g, "Polling", font, 67);
+        DrawPanelText(g, "Rate", font, 79);
         DrawPanelText(g, "DPI", font, 135);
         DrawPanelText(g, "LOD", font, 179);
         DrawPanelText(g, "Sleep", font, 223);
@@ -439,14 +469,18 @@ public sealed class MenuForm : Form
         DrawDivider(g, Sc(157));
         DrawDivider(g, Sc(201));
 
-        // NoWrap + NoClip: "1000 Hz" entra justo en el boton y no debe partirse en dos lineas.
+        // Inter es mas ancha que Segoe UI: 8.25 px deja en "4000 Hz" el mismo margen que antes.
+        using var hzFont = AppFonts.SemiBold(8.25f * _s);
+        // Las demas filas tienen lugar para 9 px: por debajo, "1600" se confunde con "1800".
+        using var optionFont = AppFonts.SemiBold(Math.Max(9f, 8.25f * _s));
+        // NoWrap + NoClip: "4000 Hz" entra justo en el boton; no debe partirse ni perder letras.
         using var cf = new StringFormat(StringFormatFlags.NoWrap | StringFormatFlags.NoClip)
-            { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.None };
         for (int i = 0; i < PanelHz.Length; i++)
-            DrawHzChip(g, PanelHz[i], HzChipRect(i), font, cf);
+            DrawHzChip(g, PanelHz[i], HzChipRect(i), hzFont, cf);
         foreach (var (row, y, options) in OptionRows)
             for (int i = 0; i < options.Length; i++)
-                DrawOptionChip(g, row, options[i].value, options[i].label, ChipRect(i, y), font, cf);
+                DrawOptionChip(g, row, options[i].value, options[i].label, ChipRect(i, y), optionFont, cf);
     }
 
     /// <summary>Texto del panel alineado a la izquierda y centrado verticalmente en centerY.</summary>
@@ -552,7 +586,7 @@ public sealed class MenuForm : Form
         g.Restore(sg);
 
         // texto: origen en x=30.7; DrawString suma ~1/6 em de margen a la izquierda.
-        using (var font = new Font("Segoe UI", 10f, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var font = AppFonts.SemiBold(10f))
         using (var tb = new SolidBrush(_t.Text))
         using (var sf = new StringFormat(StringFormatFlags.NoWrap) { LineAlignment = StringAlignment.Center })
             g.DrawString("Settings", font, tb, new RectangleF(29f, 0f, 48f, 36f), sf);
@@ -624,18 +658,22 @@ public sealed class MenuForm : Form
     private void DrawBattery(Graphics g)
     {
         int pct = BatteryPercent ?? 0;
-        string txt = BatteryPercent.HasValue ? $"{pct}%" : "n/d";
+        string txt = BatteryPercent.HasValue ? $"{pct}%" : "N/A";
 
-        using var font = new Font("Segoe UI", 10f * _s, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var font = AppFonts.SemiBold(10f * _s);
         using var textBrush = new SolidBrush(_t.Text);
-        var textRect = new RectangleF(Sc(110), Sc(11), Sc(55), Sc(36));
-        using var sfR = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
+        // Borde derecho fijo en x=195, a 6 px del icono de bateria. GenericTypographic evita el margen de DrawString.
+        var textRect = new RectangleF(Sc(110), Sc(11), Sc(195) - Sc(110), Sc(36));
+        using var sfR = new StringFormat(StringFormat.GenericTypographic)
+            { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
         g.DrawString(txt, font, textBrush, textRect, sfR);
 
         if (Charging)
         {
+            // rayito de 20 px: termina 4 px antes del texto, segun su ancho real.
+            float textW = g.MeasureString(txt, font, textRect.Size, sfR).Width;
             var sb = g.Save();
-            g.TranslateTransform(Sc(173), Sc(19));
+            g.TranslateTransform(textRect.Right - textW - Sc(4) - 20f * _s, Sc(19));
             g.ScaleTransform(_s * 0.8333f, _s * 0.8333f);
             ChargeIcon.Draw(g, _t.ChargeCircle);
             g.Restore(sb);
@@ -672,12 +710,12 @@ public sealed class MenuForm : Form
         bool lowActive = AppliedHz == Low;
         bool highActive = AppliedHz == High;
 
-        using var font = new Font("Segoe UI", 9.5f * _s, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var font = AppFonts.SemiBold(9.5f * _s);
         using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
 
         if (!lowActive && !highActive && !_editMode)
         {
-            string label = WiredCapped ? $"{AppliedHz} Hz (cable)" : $"Actual: {AppliedHz} Hz";
+            string label = WiredCapped ? $"{AppliedHz} Hz (wired)" : $"Current: {AppliedHz} Hz";
             using var lb = new SolidBrush(_t.Muted);
             g.DrawString(label, font, lb, pill, sf);
             DrawEditHints(g, pill);
@@ -725,7 +763,7 @@ public sealed class MenuForm : Form
     {
         var r = StartupRect();
         bool on = StartupEnabled;
-        Color bg = on ? _t.IcoBgActive : (_hover == Hit.Startup ? _t.Hover : _t.CardBg);
+        Color bg = on ? _t.IcoBgActive : (_hover == Hit.Startup ? _t.Hover : Color.Transparent);
         Color fg = on ? _t.IcoColorActive : _t.Muted;
 
         using (var b = new SolidBrush(bg))
@@ -780,10 +818,10 @@ public sealed class MenuForm : Form
         }
         g.Restore(st);
 
-        using var font = new Font("Segoe UI", 9.5f * _s, FontStyle.Regular, GraphicsUnit.Pixel);
+        using var font = AppFonts.Regular(9.5f * _s);
         using var tb = new SolidBrush(_t.Text);
         using var sf = new StringFormat { LineAlignment = StringAlignment.Center };
-        g.DrawString("Salir", font, tb, new RectangleF(Sc(196), r.Y, Sc(40), r.Height), sf);
+        g.DrawString("Exit", font, tb, new RectangleF(Sc(196), r.Y, Sc(40), r.Height), sf);
     }
 
     private static GraphicsPath Rounded(Rectangle rect, int radius) =>

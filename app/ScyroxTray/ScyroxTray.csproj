@@ -20,6 +20,9 @@
 
   <ItemGroup>
     <EmbeddedResource Include="icon_scyrox.png" />
+    <EmbeddedResource Include="Fonts\Inter_18pt-Regular.ttf" LogicalName="Inter-Regular.ttf" />
+    <EmbeddedResource Include="Fonts\Inter_18pt-SemiBold.ttf" LogicalName="Inter-SemiBold.ttf" />
+    <EmbeddedResource Include="Fonts\OFL.txt" LogicalName="Inter-OFL.txt" />
     <PackageReference Include="HidSharp" Version="2.1.0" />
   </ItemGroup>
 

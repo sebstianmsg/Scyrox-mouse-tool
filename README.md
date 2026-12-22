@@ -16,11 +16,11 @@ ellas al instante; muestra la **batería real** y detecta la **carga**. Desde el
 **Modo normal** (tarjeta cerrada):
 
 ```
- ⚙ Settings ^           90% ⚡ 🔋   <- botón Settings (izq); batería (+⚡ si carga) a la der
+ ⚙ Settings ^           ⚡ 90% 🔋   <- botón Settings (izq); batería (+⚡ si carga) a la der
  ─────────────────────────────
  [   500 Hz    |    4000 Hz   ]    <- píldora: menor=verde (izq), mayor=azul (der)
  ─────────────────────────────
- ⏻                        ⎋ Salir
+ ⏻                        ⎋ Exit
 ```
 
 **Modo edición** (el botón Settings despliega el panel hacia arriba; la flecha gira):
@@ -42,7 +42,7 @@ ellas al instante; muestra la **batería real** y detecta la **carga**. Desde el
  ─────────────────────────────
  [ ⌇ 500 Hz ⌇ |   4000 Hz    ]    <- borde punteado; lado en edición resaltado
  ─────────────────────────────
- ⏻                        ⎋ Salir
+ ⏻                        ⎋ Exit
 ```
 
 - La **píldora** muestra el par elegido y aplica esa frecuencia al tocar un lado.
@@ -63,6 +63,12 @@ ellas al instante; muestra la **batería real** y detecta la **carga**. Desde el
   se pone verde con un badge cuando está activo.
 - Tema **claro/oscuro** automático según Windows.
 - Se cierra solo al hacer click fuera. Esquinas redondeadas + sombra.
+- **Fondo glass** dibujado por la app: al abrir el menú captura lo que hay detrás, lo
+  desenfoca y lo tiñe. No depende de los efectos de transparencia de Windows, así que se
+  mantiene con el **ahorro de batería**. Es una imagen fija mientras el menú está abierto,
+  y queda solo en memoria hasta cerrarlo.
+- Tipografía **Inter**, incluida en el exe bajo la SIL Open Font License
+  (`app/ScyroxTray/Fonts/OFL.txt`).
 
 ### DPI, LOD y Sleep
 
@@ -87,7 +93,7 @@ ellas al instante; muestra la **batería real** y detecta la **carga**. Desde el
   Migra el formato viejo `{ "LastHz": X }` → par `500/4000`, activo `X`.
 - El valor que el mouse **tiene realmente** (`AppliedHz`) es aparte: si por cable se
   cae a 1000 Hz, o si cambiaste la frecuencia desde scyrox.net, la píldora muestra ese
-  valor real ("Actual: N Hz" / "1000 Hz (cable)") sin marcar ningún lado hasta que toques uno.
+  valor real ("Current: N Hz" / "1000 Hz (wired)") sin marcar ningún lado hasta que toques uno.
   El tooltip del ícono siempre refleja `AppliedHz`.
 
 ## Funciones
@@ -98,7 +104,7 @@ ellas al instante; muestra la **batería real** y detecta la **carga**. Desde el
 | **Chequeo "despierto"** | Antes de cambiar envía `0x03`; si `inBuf[6] ≠ 1` avisa "Mouse dormido…" y no manda el `07`. |
 | **Batería real** | Comando `0x04`: voltaje (mV) → % con la tabla exacta de scyrox.net. |
 | **Detección de carga** | Al conectar el cable, el mouse pasa a modo cableado (PID `0xF5F6`); se muestra el **rayo** en el panel y en el ícono. |
-| **Auto-bajar al cablear** | Al conectar el cable: si el **menor del par** es ≤ 1000 Hz, se aplica ese valor; si el par es todo > 1000 Hz, se aplica **1000 Hz** ("1000 Hz (cable)"). Al volver a wireless se reaplica el menor del par. |
+| **Auto-bajar al cablear** | Al conectar el cable: si el **menor del par** es ≤ 1000 Hz, se aplica ese valor; si el par es todo > 1000 Hz, se aplica **1000 Hz** ("1000 Hz (wired)"). Al volver a wireless se reaplica el menor del par. |
 | **Tooltip** | `Scyrox V8 | 4000 Hz | 🔋 97% ⚡` (el nombre es el **modelo detectado**; muestra la frecuencia **real**; agrega "(cable)" si está capado y "(alto consumo)" a 8000 Hz). |
 | **Detección de modelo** | Comando `0x01`: identifica el modelo real (V8/V6) por el par `(cid, mid)` de la respuesta. El nombre aparece en el tooltip y en las notificaciones; por defecto `"Scyrox Mouse"` hasta la primera respuesta válida. No afecta Hz ni batería (ver más abajo). |
 | **Aviso batería baja** | Notificación única cuando baja de 15%; se rearma al subir o al cargar. |
