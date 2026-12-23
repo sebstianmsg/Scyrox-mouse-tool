@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 
@@ -9,7 +10,9 @@ namespace ScyroxTray;
 ///   fila superior: boton "Settings" (izq) y bateria (der);
 ///   pildora con el par elegido (menor=verde izq, mayor=azul der);
 ///   fila inferior: boton "Iniciar con Windows" (izq) y "Exit" (der).
-/// El boton Settings abre el panel "Settings" (modo edicion) hacia arriba.
+/// El boton Settings abre el panel "Settings" (modo edicion): la tarjeta crece hacia arriba.
+/// La ventana tiene siempre el tamano de la tarjeta abierta y lo que sobra es transparente, asi
+/// que animar no la mueve ni la redimensiona.
 /// Se cierra al perder el foco. Sin timers en reposo.
 /// </summary>
 public sealed class MenuForm : Form
@@ -51,14 +54,29 @@ public sealed class MenuForm : Form
     private enum Side { Low, High }
     private Side _editingSide = Side.Low;
     private bool _editMode;
-    private int _cardY;    // offset vertical del card cuando el panel esta desplegado
+
+    // Animacion del panel: para ajustarla alcanza con estos valores.
+    private const int OpenMs = 280;   // apertura completa, rebote incluido
+    private const int BounceMs = 80;  // parte final de OpenMs: vuelta del rebote
+    private const int BouncePx = 3;   // cuanto se pasa antes de volver (px @96dpi)
+    private const int CloseMs = 180;
+
+    private readonly System.Windows.Forms.Timer _animTimer = new() { Interval = 10 }; // solo corre al animar
+    private readonly Stopwatch _animClock = new();
+    private float _reveal;     // alto visible del panel, en px reales: 0 = cerrado
+    private float _animFrom;   // _reveal al empezar la animacion
+    private float _animMs;     // duracion sin contar el rebote
+
+    // Geometria en px reales, fijada al mostrar el menu.
+    private int _closedY;      // borde superior de la tarjeta cerrada, relativo a la ventana
+    private int _bounce;       // rebote, limitado por el lugar disponible arriba
+    private int _shift;        // cuanto baja la tarjeta al abrir si el panel no entra arriba (casi siempre 0)
+    private LayeredSurface? _surface;
 
     // Layout base en px @96dpi (tarjeta cerrada).
     private const int CardW = 248;
     private const int CardH = 163;
     private const int PanelH = 250;
-    private const int Gap = 8;
-    private const int PanelArea = PanelH + Gap; // lo que crece el form hacia arriba
 
     private static readonly int[] PanelHz = { 125, 250, 500, 1000, 2000, 4000, 8000 };
 
@@ -75,13 +93,17 @@ public sealed class MenuForm : Form
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
         TopMost = true;
-        DoubleBuffered = true;
+        // OnPaint publica el cuadro completo con UpdateLayeredWindow: no hay nada que borrar antes.
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.Opaque, true);
+        // Un segundo toque rapido en Settings es otro click, no un doble click.
+        SetStyle(ControlStyles.StandardDoubleClick, false);
         KeyPreview = true;
         AutoScaleMode = AutoScaleMode.None;
         _s = DeviceDpi / 96f;
         ClientSize = new Size(Sc(CardW), Sc(CardH));
 
         Deactivate += (_, _) => OnDeactivated();
+        _animTimer.Tick += (_, _) => Animate();
     }
 
     protected override CreateParams CreateParams
@@ -89,8 +111,10 @@ public sealed class MenuForm : Form
         get
         {
             const int CS_DROPSHADOW = 0x00020000;
+            const int WS_EX_LAYERED = 0x00080000;
             var cp = base.CreateParams;
             cp.ClassStyle |= CS_DROPSHADOW;
+            cp.ExStyle |= WS_EX_LAYERED;
             return cp;
         }
     }
@@ -99,35 +123,48 @@ public sealed class MenuForm : Form
 
     public void ShowAtCursor()
     {
-        _t = Theme.Current();
-        BackColor = _t.CardBg;
-        _s = DeviceDpi / 96f;
-        _editMode = false;
-        _editingSide = Side.Low;
-        _cardY = 0;
-        ClientSize = new Size(Sc(CardW), Sc(CardH));
-        ApplyRoundedRegion();
-
         var pos = Cursor.Position;
         var wa = Screen.FromPoint(pos).WorkingArea;
-        int x = pos.X - Width;
-        int y = pos.Y - Height;
+
+        _t = Theme.Current();
+        BackColor = _t.CardBg;
+        _s = DpiAt(pos) / 96f;
+        ResetPanel();
+
+        int w = Sc(CardW), h = Sc(CardH), panel = Sc(PanelH);
+        int x = pos.X - w;
+        int y = pos.Y - h;
         if (x < wa.Left) x = pos.X;
         if (y < wa.Top) y = pos.Y;
-        x = Math.Min(Math.Max(x, wa.Left), wa.Right - Width);
-        y = ClampY(y, Height, wa);
-        Location = new Point(x, y);
+        x = Math.Min(Math.Max(x, wa.Left), wa.Right - w);
+        y = ClampY(y, h, wa);
 
-        // Antes de Show(), para no capturar el propio menu. Incluye la zona del panel Settings.
-        int openH = Sc(CardH + PanelArea);
-        var openBounds = new Rectangle(x, ClampY(y - Sc(PanelArea), openH, wa), Width, openH);
-        _backdrop?.Dispose();
-        _backdrop = GlassBackdrop.Capture(Rectangle.Union(Bounds, openBounds), _t.CardBg);
+        // La ventana ocupa desde ya la zona del panel y del rebote, sin salirse por arriba.
+        int room = y - wa.Top - panel;
+        _shift = Math.Max(0, -room);
+        _bounce = Math.Clamp(room, 0, Sc(BouncePx));
+        _closedY = panel + _bounce - _shift;
+        Bounds = new Rectangle(x, y - _closedY, w, panel + _bounce + h);
+
+        // Antes de Show(), para no capturar el propio menu.
+        ReleaseGraphics();
+        _backdrop = GlassBackdrop.Capture(Bounds, _t.CardBg);
+        _surface = new LayeredSurface(Width, Height);
+        Render();
 
         Show();
         Activate();
         SetForegroundWindow(Handle);
-        Invalidate();
+    }
+
+    /// <summary>DPI del monitor donde se va a abrir: el de la ventana es el del monitor anterior.</summary>
+    private int DpiAt(Point p) =>
+        GetDpiForMonitor(MonitorFromPoint(p, 2 /* el mas cercano */), 0, out uint dpi, out _) == 0 ? (int)dpi : DeviceDpi;
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        e.Cancel = true; // el tamano ya se calculo para el monitor de destino
+        base.OnDpiChanged(e);
     }
 
     private static int ClampY(int y, int height, Rectangle workingArea) =>
@@ -136,19 +173,27 @@ public sealed class MenuForm : Form
     protected override void OnVisibleChanged(EventArgs e)
     {
         base.OnVisibleChanged(e);
-        if (!Visible) ReleaseBackdrop();
+        if (Visible) return;
+        ResetPanel(); // la proxima vez abre cerrado, sin importar como se oculto
+        ReleaseGraphics();
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) ReleaseBackdrop();
+        if (disposing)
+        {
+            _animTimer.Dispose();
+            ReleaseGraphics();
+        }
         base.Dispose(disposing);
     }
 
-    private void ReleaseBackdrop()
+    private void ReleaseGraphics()
     {
         _backdrop?.Dispose();
         _backdrop = null;
+        _surface?.Dispose();
+        _surface = null;
     }
 
     private void OnDeactivated()
@@ -162,25 +207,14 @@ public sealed class MenuForm : Form
         Hide();
     }
 
-    private void ApplyRoundedRegion()
-    {
-        int r = Sc(8);
-        if (_cardY > 0)
-        {
-            using var panel = Rounded(new Rectangle(0, 0, Sc(CardW), Sc(PanelH)), r);
-            using var card = Rounded(new Rectangle(0, _cardY, Sc(CardW), Sc(CardH)), r);
-            var reg = new Region(panel);
-            reg.Union(card);
-            Region = reg;
-        }
-        else
-        {
-            using var path = Rounded(new Rectangle(0, 0, Width, Height), r);
-            Region = new Region(path);
-        }
-    }
+    // ---- modo edicion: transiciones ----
 
-    // ---- modo edicion: layout / transiciones ----
+    private bool Animating => _animTimer.Enabled;
+
+    /// <summary>Borde superior de la barra de Settings, relativo a la ventana.</summary>
+    private int CardY => _closedY + (int)Math.Round(_shift * OpenFraction);
+
+    private float OpenFraction => Math.Min(1f, _reveal / Sc(PanelH));
 
     private void ToggleEdit()
     {
@@ -192,30 +226,64 @@ public sealed class MenuForm : Form
     {
         _editMode = true;
         _editingSide = Side.Low; // por defecto queda seleccionado el lado izquierdo
-        SetSettings(null);
-        SetPanelLayout(true);
-        Update(); // dibujar el panel antes de la lectura, que bloquea la interfaz
-        SettingsRequested?.Invoke();
+        if (_reveal == 0) SetSettings(null); // si se reabre a medio cerrar, lo que se ve no cambia de golpe
+        StartAnimation();
     }
 
     private void ExitEdit()
     {
         _editMode = false;
-        SetPanelLayout(false);
         PairChanged?.Invoke(); // se guarda al salir
+        StartAnimation();
     }
 
-    /// <summary>Crece/encoge el form manteniendo fija en pantalla la posicion del card.</summary>
-    private void SetPanelLayout(bool open)
+    /// <summary>Va desde donde este el panel hasta abierto o cerrado, segun _editMode.</summary>
+    private void StartAnimation()
     {
-        int cardScreenY = Location.Y + _cardY; // posicion en pantalla del borde superior del card
-        _cardY = open ? Sc(PanelArea) : 0;
-        ClientSize = new Size(Sc(CardW), open ? Sc(CardH + PanelArea) : Sc(CardH));
-        ApplyRoundedRegion();
+        float panel = Sc(PanelH);
+        float distance = Math.Abs((_editMode ? panel : 0) - _reveal);
+        _animFrom = _reveal;
+        _animMs = Math.Min(1f, distance / panel) * (_editMode ? OpenMs - BounceMs : CloseMs);
+        _animClock.Restart();
+        _animTimer.Start();
+        Render();
+    }
 
-        var wa = Screen.FromPoint(Location).WorkingArea;
-        Location = new Point(Location.X, ClampY(cardScreenY - _cardY, Height, wa));
-        Invalidate();
+    private void Animate()
+    {
+        float ms = (float)_animClock.Elapsed.TotalMilliseconds;
+        float target = _editMode ? Sc(PanelH) : 0;
+        float peak = _editMode ? target + _bounce : target;
+
+        if (ms < _animMs)
+        {
+            float left = 1 - ms / _animMs;
+            _reveal = peak + (_animFrom - peak) * left * left * left; // desacelera hasta frenar
+        }
+        else if (_editMode && ms < _animMs + BounceMs)
+        {
+            float k = (ms - _animMs) / BounceMs;
+            _reveal = peak - _bounce * k * k * (3 - 2 * k);
+        }
+        else
+        {
+            _animTimer.Stop();
+            _reveal = target;
+            UpdateHover(PointToClient(Cursor.Position)); // el panel recien ahora responde
+            Render();
+            if (_editMode) SettingsRequested?.Invoke(); // bloquea la interfaz: por eso va al final
+            return;
+        }
+        Render();
+    }
+
+    private void ResetPanel()
+    {
+        _animTimer.Stop();
+        _reveal = 0;
+        _editMode = false;
+        _editingSide = Side.Low;
+        _hover = Hit.None; _hoverHz = 0; _hoverOption = null;
     }
 
     // ---- hit testing (coords del card, relativas a su origen) ----
@@ -224,9 +292,9 @@ public sealed class MenuForm : Form
     private RectangleF PillLowRect() { var p = PillRect(); return new(p.X, p.Y, p.Width / 2, p.Height); }
     private RectangleF PillHighRect() { var p = PillRect(); return new(p.X + p.Width / 2, p.Y, p.Width / 2, p.Height); }
     private RectangleF StartupRect() => new(Sc(11), Sc(117), Sc(36), Sc(36));
-    private RectangleF ExitRect() => new(Sc(164), Sc(117), Sc(72), Sc(36));
+    private RectangleF ExitRect() => new(Sc(189), Sc(117), Sc(48), Sc(36));
 
-    /// <summary>Rect de un boton del panel (coords absolutas del form; panel en el tope).</summary>
+    /// <summary>Rect de un boton del panel (coords del panel, relativas a su origen).</summary>
     private RectangleF ChipRect(int col, int y) => new(Sc(59 + 45 * col), Sc(y), Sc(41), Sc(28));
 
     /// <summary>Polling Rate ocupa dos lineas de hasta 4 botones.</summary>
@@ -236,7 +304,8 @@ public sealed class MenuForm : Form
 
     private int PanelHzAt(Point p)
     {
-        if (!_editMode) return 0;
+        if (!_editMode || Animating) return 0;
+        p.Y -= CardY - Sc(PanelH);
         for (int i = 0; i < PanelHz.Length; i++)
             if (HzChipRect(i).Contains(p) && !WiredDisabled(PanelHz[i])) return PanelHz[i];
         return 0;
@@ -259,7 +328,8 @@ public sealed class MenuForm : Form
     /// <summary>Opcion clickeable de DPI, LOD o Sleep bajo el punto.</summary>
     private (SettingRow row, int value)? OptionAt(Point p)
     {
-        if (!_editMode) return null;
+        if (!_editMode || Animating) return null;
+        p.Y -= CardY - Sc(PanelH);
         foreach (var (row, y, options) in OptionRows)
         {
             if (!RowEnabled(row)) continue;
@@ -271,10 +341,11 @@ public sealed class MenuForm : Form
 
     private Hit HitTest(Point pAbs)
     {
-        var p = new Point(pAbs.X, pAbs.Y - _cardY); // a coords del card
+        var p = new Point(pAbs.X, pAbs.Y - CardY); // a coords del card
         if (SettingsRect().Contains(p)) return Hit.Settings;
-        if (PillLowRect().Contains(p)) return Hit.PillLow;
-        if (PillHighRect().Contains(p)) return Hit.PillHigh;
+        // Aplicar una frecuencia bloquea la interfaz: la pildora espera a que termine la animacion.
+        if (!Animating && PillLowRect().Contains(p)) return Hit.PillLow;
+        if (!Animating && PillHighRect().Contains(p)) return Hit.PillHigh;
         if (StartupRect().Contains(p)) return Hit.Startup;
         if (ExitRect().Contains(p)) return Hit.Exit;
         return Hit.None;
@@ -283,9 +354,14 @@ public sealed class MenuForm : Form
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        int hz = PanelHzAt(e.Location);
-        var opt = OptionAt(e.Location);
-        var h = hz != 0 || opt != null ? Hit.None : HitTest(e.Location);
+        UpdateHover(e.Location);
+    }
+
+    private void UpdateHover(Point p)
+    {
+        int hz = PanelHzAt(p);
+        var opt = OptionAt(p);
+        var h = hz != 0 || opt != null ? Hit.None : HitTest(p);
         bool hand = hz != 0 || opt != null || h != Hit.None;
         Cursor = hand ? Cursors.Hand : Cursors.Default;
         if (h != _hover || hz != _hoverHz || opt != _hoverOption)
@@ -413,37 +489,58 @@ public sealed class MenuForm : Form
     }
 
     // ---- painting ----
-    protected override void OnPaint(PaintEventArgs e)
+    protected override void OnPaint(PaintEventArgs e) => Render();
+
+    /// <summary>Dibuja el menu y lo publica de una vez: contorno y contenido cambian juntos.</summary>
+    private void Render()
     {
-        var g = e.Graphics;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-        g.Clear(_t.CardBg);
-        _backdrop?.Draw(g, Location);
+        if (_surface == null) return;
 
-        if (_editMode) DrawPanel(g);
+        int cardY = CardY;
+        int reveal = (int)Math.Round(_reveal);
+        var visible = new Rectangle(0, cardY - reveal, Sc(CardW), reveal + Sc(CardH));
 
-        var st = g.Save();
-        g.TranslateTransform(0, _cardY);
+        using (var g = _surface.CreateGraphics())
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            g.Clear(_t.CardBg);
+            _backdrop?.Draw(g, Location);
 
-        DrawCardBorder(g, CardH);
+            // El contenido no se mueve: el borde superior lo va descubriendo.
+            if (reveal > 0)
+            {
+                var panel = g.Save();
+                g.TranslateTransform(0, cardY - Sc(PanelH));
+                DrawPanel(g);
+                g.Restore(panel);
+            }
 
-        DrawSettingsButton(g);
-        DrawBattery(g);
-        DrawDivider(g, Sc(55));
-        DrawPill(g);
-        DrawDivider(g, Sc(108));
-        DrawStartupButton(g);
-        DrawExit(g);
+            var card = g.Save();
+            g.TranslateTransform(0, cardY);
+            if (reveal > 0) DrawDivider(g, 0);
+            DrawSettingsButton(g);
+            DrawBattery(g);
+            DrawDivider(g, Sc(55));
+            DrawPill(g);
+            DrawDivider(g, Sc(108));
+            DrawStartupButton(g);
+            DrawExit(g);
+            g.Restore(card);
 
-        g.Restore(st);
+            g.TranslateTransform(0, visible.Y);
+            DrawCardBorder(g, visible.Height);
+        }
+
+        using var outline = Rounded(visible, Sc(8));
+        _surface.Publish(Handle, Location, outline);
     }
 
-    /// <summary>Borde de una tarjeta, con un reflejo tenue en el borde superior.</summary>
+    /// <summary>Borde de la tarjeta, con un reflejo tenue en el borde superior.</summary>
     private void DrawCardBorder(Graphics g, int height)
     {
         using var pen = new Pen(_t.Border, 1);
-        using var path = Rounded(new Rectangle(0, 0, Sc(CardW) - 1, Sc(height) - 1), Sc(8));
+        using var path = Rounded(new Rectangle(0, 0, Sc(CardW) - 1, height - 1), Sc(8));
         g.DrawPath(pen, path);
 
         using var shine = new Pen(Color.FromArgb(28, Color.White), 1);
@@ -452,8 +549,6 @@ public sealed class MenuForm : Form
 
     private void DrawPanel(Graphics g)
     {
-        DrawCardBorder(g, PanelH);
-
         // Textos: DrawString suma ~1/6 em de margen, por eso x=13 para un origen en ~14.6.
         using (var titleFont = AppFonts.SemiBold(10.5f * _s))
             DrawPanelText(g, "Settings", titleFont, 22);
@@ -591,14 +686,14 @@ public sealed class MenuForm : Form
         using (var sf = new StringFormat(StringFormatFlags.NoWrap) { LineAlignment = StringAlignment.Center })
             g.DrawString("Settings", font, tb, new RectangleF(29f, 0f, 48f, 36f), sf);
 
-        // flecha ^ : translate(77,12) scale(0.5) sobre path "M6 15l6-6 6 6". Gira 180 en edicion.
+        // flecha ^ : translate(77,12) scale(0.5) sobre path "M6 15l6-6 6 6". Gira 180 a medida que se abre el panel.
         var sa = g.Save();
         g.TranslateTransform(77f, 12f);
         g.ScaleTransform(0.5f, 0.5f);
-        if (_editMode)
+        if (_reveal > 0)
         {
             g.TranslateTransform(12f, 12f);
-            g.RotateTransform(180f);
+            g.RotateTransform(180f * OpenFraction);
             g.TranslateTransform(-12f, -12f);
         }
         using (var pen = new Pen(_t.Text, 3f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
@@ -805,9 +900,17 @@ public sealed class MenuForm : Form
             g.FillPath(hb, hp);
         }
 
+        // La "t" termina donde termina el icono de bateria (x=201 + 29.5); el icono va 6 px antes del texto.
+        using var font = AppFonts.Regular(9.5f * _s);
+        using var sf = new StringFormat(StringFormat.GenericTypographic)
+            { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
+        float right = Sc(201) + 30.5f * _s; // +1: margen propio de la "t"
+        var textRect = new RectangleF(r.X, r.Y, right - r.X, r.Height);
+        float textW = g.MeasureString("Exit", font, textRect.Size, sf).Width;
+
         var st = g.Save();
         float icon = Sc(16);
-        g.TranslateTransform(Sc(176), Sc(127));
+        g.TranslateTransform((float)Math.Round(right - textW - 6f * _s - icon), Sc(127));
         float f = icon / 24f;
         g.ScaleTransform(f, f);
         using (var pen = new Pen(_t.Text, 2f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
@@ -818,10 +921,8 @@ public sealed class MenuForm : Form
         }
         g.Restore(st);
 
-        using var font = AppFonts.Regular(9.5f * _s);
         using var tb = new SolidBrush(_t.Text);
-        using var sf = new StringFormat { LineAlignment = StringAlignment.Center };
-        g.DrawString("Exit", font, tb, new RectangleF(Sc(196), r.Y, Sc(40), r.Height), sf);
+        g.DrawString("Exit", font, tb, textRect, sf);
     }
 
     private static GraphicsPath Rounded(Rectangle rect, int radius) =>
@@ -845,4 +946,106 @@ public sealed class MenuForm : Form
 
     [DllImport("user32.dll")]
     private static extern int GetMessageTime();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(Point pt, int flags);
+
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint dpiX, out uint dpiY);
+
+    /// <summary>Imagen en memoria que se publica como contenido de una ventana WS_EX_LAYERED.</summary>
+    private sealed class LayeredSurface : IDisposable
+    {
+        private readonly Size _size;
+        private readonly int[] _pixels;
+        private readonly IntPtr _dc, _bitmap, _oldBitmap, _bits;
+
+        public LayeredSurface(int width, int height)
+        {
+            _size = new Size(width, height);
+            _pixels = new int[width * height];
+            var header = new BitmapInfoHeader
+            {
+                Size = Marshal.SizeOf<BitmapInfoHeader>(), Width = width, Height = -height, // de arriba hacia abajo
+                Planes = 1, BitCount = 32,
+            };
+            _dc = CreateCompatibleDC(IntPtr.Zero);
+            _bitmap = CreateDIBSection(_dc, ref header, 0, out _bits, IntPtr.Zero, 0);
+            if (_bitmap == IntPtr.Zero)
+            {
+                DeleteDC(_dc);
+                throw new System.ComponentModel.Win32Exception("CreateDIBSection");
+            }
+            _oldBitmap = SelectObject(_dc, _bitmap);
+        }
+
+        public Graphics CreateGraphics() => Graphics.FromHdc(_dc);
+
+        /// <summary>Deja opaco el interior del contorno y transparente el resto, y actualiza la ventana.</summary>
+        public void Publish(IntPtr window, Point location, GraphicsPath outline)
+        {
+            GdiFlush();
+            Marshal.Copy(_bits, _pixels, 0, _pixels.Length);
+            for (int i = 0; i < _pixels.Length; i++) _pixels[i] &= 0xFFFFFF;
+
+            using (var region = new Region(outline))
+            using (var identity = new Matrix())
+                foreach (var scan in region.GetRegionScans(identity))
+                    for (int y = (int)scan.Top; y < (int)scan.Bottom; y++)
+                        for (int x = (int)scan.Left; x < (int)scan.Right; x++)
+                            _pixels[y * _size.Width + x] |= unchecked((int)0xFF000000);
+
+            for (int i = 0; i < _pixels.Length; i++)
+                if (_pixels[i] >= 0) _pixels[i] = 0; // alfa 0: transparente y deja pasar los clicks
+            Marshal.Copy(_pixels, 0, _bits, _pixels.Length);
+
+            var size = _size;
+            var origin = Point.Empty;
+            var blend = new BlendFunction { SourceConstantAlpha = 255, AlphaFormat = 1 }; // AC_SRC_ALPHA
+            UpdateLayeredWindow(window, IntPtr.Zero, ref location, ref size, _dc, ref origin, 0, ref blend, 2); // ULW_ALPHA
+        }
+
+        public void Dispose()
+        {
+            SelectObject(_dc, _oldBitmap);
+            DeleteObject(_bitmap);
+            DeleteDC(_dc);
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BitmapInfoHeader
+        {
+            public int Size, Width, Height;
+            public short Planes, BitCount;
+            public int Compression, SizeImage, XPelsPerMeter, YPelsPerMeter, ClrUsed, ClrImportant;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BlendFunction
+        {
+            public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat;
+        }
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateCompatibleDC(IntPtr dc);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateDIBSection(IntPtr dc, ref BitmapInfoHeader info, int usage, out IntPtr bits, IntPtr section, int offset);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr obj);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteDC(IntPtr dc);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool GdiFlush();
+
+        [DllImport("user32.dll")]
+        private static extern bool UpdateLayeredWindow(IntPtr window, IntPtr dstDc, ref Point location, ref Size size,
+            IntPtr srcDc, ref Point srcLocation, int colorKey, ref BlendFunction blend, int flags);
+    }
 }

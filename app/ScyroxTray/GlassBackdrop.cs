@@ -11,7 +11,7 @@ namespace ScyroxTray;
 /// </summary>
 public sealed class GlassBackdrop : IDisposable
 {
-    private const int TintAlpha = 204; // ~80%: mantiene legible el texto sobre cualquier fondo
+    private const int TintAlpha = 153; // 60%: mas bajo se nota mas el fondo, pero el texto pierde contraste
     private const int Shrink = 8;      // el desenfoque se hace a 1/8 del tamano
     private const int BlurRadius = 2;  // en pixeles reducidos
     private const int BlurPasses = 3;  // 3 pasadas de caja aproximan un desenfoque gaussiano

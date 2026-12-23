@@ -11,7 +11,7 @@
 
 **In:**
 
-- Fondo glass dibujado por la app (`GlassBackdrop.cs`): captura de lo que hay detrás, desenfoque y tinte con `Theme.CardBg` al 80%.
+- Fondo glass dibujado por la app (`GlassBackdrop.cs`): captura de lo que hay detrás, desenfoque y tinte con `Theme.CardBg` al 60%.
 - Inter Regular y SemiBold incluidas en el exe (`AppFonts.cs`, `Fonts/`), con su licencia.
 - Reflejo tenue en el borde superior de las dos tarjetas.
 - Temas claro y oscuro.
